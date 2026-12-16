@@ -1,0 +1,20 @@
+# Rust / Cargo build outputs (Cargo.lock is intentionally tracked for binary crates)
+/target/
+**/*.rs.bk
+*.pdb
+
+# UpgradeNH temporary staging & local test artifacts
+.upgradenh-staging-*/
+*.bundle.zst
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

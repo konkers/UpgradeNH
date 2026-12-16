@@ -1,0 +1,121 @@
+# Declarative GTNH Settings Classification & Artifact Rules
+# Embedded into upgradenh-core via include_str! and optionally overridden on disk.
+
+schema_version = 1
+
+[noise]
+# Keys matching these case-insensitive globs are mod-written runtime state or version stamps
+# and must NEVER be migrated as "user customizations".
+key_globs = [
+    "*configversion*",
+    "*config_version*",
+    "*schemaversion*",
+    "*prevdefaultservers*",
+    "config/defaultserverlist.cfg:general.s:servers",
+    "*modpackversion*",
+    "*displayedmodpackversion*",
+    "savedversion",
+    "*.version",
+    "*:version",
+    "lastserver",
+    "overridewidth",
+    "overrideheight",
+    "*seenchangelog*",
+    "*splashviewed*",
+    "*optionsmanagerviewed*",
+    "*notification hint seen*",
+    "*welcomepopup*",
+    "*displaypopup*",
+    "cache.s:digest",
+    "*lastloaded*",
+    "*timestamp*",
+    "*uuid*",
+    "clienttoken",
+    "snooper*",
+    "stream*",
+]
+
+file_globs = [
+    "config/modpack-update",
+    "config/DreamCoreMod.properties",
+    "config/localconfig.txt",
+    "config/localconfig-example.txt",
+    "localconfig.cfg",
+    "config/txloader/**",
+    "config/betterquesting/DefaultQuests/**",
+    "config/vendingmachine/**",
+    "config/AppliedEnergistics2/CustomRecipes.cfg",
+    "config/AppliedEnergistics2/Facades.cfg",
+    "config/splash.properties",
+    "usercache.json",
+    "usernamecache.json",
+]
+
+[hardware_bound]
+key_globs = [
+    "*threadcount*",
+    "*threads*",
+    "*processor*",
+    "glvendor*",
+    "glrenderer*",
+]
+
+[user_preferences]
+# High-signal player preferences: auto-applied when changed from old baseline without conflict.
+file_globs = [
+    "options.txt",
+    "optionsnf.txt",
+    "optionsof.txt",
+    "optionsshaders.txt",
+    "config/angelica-options.json",
+    "config/bogosorter/keybinds.json",
+    "journeymap/config/**",
+    "saves/NEI/client.cfg",
+    "config/NEI/client.cfg",
+    "serverutilities/server/ranks.txt",
+]
+
+key_globs = [
+    "serverutilities/serverutilities.cfg:world.B:chunk_claiming",
+    "serverutilities/serverutilities.cfg:world.B:chunk_loading",
+    "serverutilities/serverutilities.cfg:backups.*",
+    "serverutilities/serverutilities.cfg:commands.*",
+    "serverutilities/serverutilities.cfg:login.*",
+    "config/angelica*.cfg:*",
+    "config/Hodgepodge.cfg:tweaks.*",
+    "config/betterquesting.cfg:general.*",
+]
+
+[gameplay_tweaks]
+# Balance / difficulty tweaks inside config/: carried over visibly, flagged on pack changes.
+key_globs = [
+    "config/GregTech/GregTech.cfg:pollution.*",
+    "config/GregTech/GregTech.cfg:machines.B:*",
+    "config/Thaumcraft.cfg:*wuss*",
+    "config/bloodmoon.cfg:*",
+    "config/InfernalMobs.cfg:*",
+    "config/SpiceOfLife.cfg:*",
+    "config/HardcoreDarkness.cfg:*",
+    "config/SpecialMobs.cfg:*",
+]
+
+[java_migration]
+# Mods incompatible with modern Java 17-25 + Angelica GTNH builds
+incompatible_angelica_mod_globs = [
+    "*optifine*",
+    "*fastcraft*",
+    "*betterfps*",
+    "*fpsplus*",
+]
+
+# Legacy Java 8 JVM flags that break or degrade Java 17-25 runtimes
+obsolete_java8_jvm_prefixes = [
+    "-XX:+UseConcMarkSweepGC",
+    "-XX:+CMSIncrementalMode",
+    "-XX:+CMSParallelRemarkEnabled",
+    "-XX:+UseParNewGC",
+    "-XX:PermSize=",
+    "-XX:MaxPermSize=",
+    "-XX:+AggressiveOpts",
+    "-XX:+UseBiasedLocking",
+]

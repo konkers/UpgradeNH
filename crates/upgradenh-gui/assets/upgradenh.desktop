@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=UpgradeNH
+Comment=Safe GTNH Instance Migrator
+Exec=upgradenh
+Icon=upgradenh
+Terminal=false
+Categories=Game;Utility;
+StartupWMClass=upgradenh

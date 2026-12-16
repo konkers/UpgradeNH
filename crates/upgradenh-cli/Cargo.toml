@@ -1,0 +1,17 @@
+[package]
+name = "upgradenh-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "upgradenh-cli"
+path = "src/main.rs"
+
+[dependencies]
+upgradenh-core = { path = "../upgradenh-core" }
+anyhow.workspace = true
+clap.workspace = true
+console.workspace = true
+indicatif.workspace = true
+serde_json.workspace = true
