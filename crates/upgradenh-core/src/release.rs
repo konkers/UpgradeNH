@@ -1,30 +1,25 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use directories::ProjectDirs;
+use ring::digest::{Context as DigestContext, SHA256};
+use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
+
 use crate::launcher::{contains_gtnh_keyword, extract_gtnh_semver};
 use crate::merge::RulesEngine;
 use crate::parsers::detect_config_format;
 use crate::parsers::forge_cfg::ForgeCfgDoc;
 use crate::parsers::ini_props::IniPropsDoc;
-use crate::plan::{CancelToken, JavaVariant};
-use crate::zip_io::{
-    SimpleZipReader, ZipEntryMeta, decode_local_zip_entry, parse_central_directory,
-    parse_eocd_from_tail,
-};
-use anyhow::{Context, Result, bail};
-use ring::digest::{Context as DigestContext, SHA256};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Read;
-use std::path::Path;
-use std::time::Duration;
-use walkdir::WalkDir;
+use crate::plan::{CancelToken, CoreEvent, JavaVariant};
+use crate::zip_io::SimpleZipReader;
 
 pub const GTNH_VERSIONS_URL: &str = "https://downloads.gtnewhorizons.com/versions.json";
 pub const GTNH_MMC_BASE_URL: &str = "https://downloads.gtnewhorizons.com/Multi_mc_downloads/";
-
-/// Maximum gap (256 KiB) bridged when coalescing adjacent ZIP config entries into one HTTP `Range` request.
-const RANGE_COALESCE_MAX_GAP_BYTES: u64 = 256 * 1024;
-/// Maximum size (4 MiB) of a single coalesced HTTP `Range` batch.
-const RANGE_COALESCE_MAX_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GtnhReleaseEntry {
@@ -52,7 +47,8 @@ impl StateSnapshot {
         self.configs.insert(lower, content);
     }
 
-    pub fn get_config(&self, rel_path: &str) -> Option<&str> {
+    /// The raw config text for `rel_path` (case-insensitive), if present.
+    pub fn config(&self, rel_path: &str) -> Option<&str> {
         let lower = normalize_rel_path(rel_path).to_ascii_lowercase();
         self.configs.get(&lower).map(String::as_str)
     }
@@ -68,8 +64,9 @@ pub fn normalize_rel_path(p: &str) -> String {
     p.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
-/// Scans an extracted `.minecraft` / `minecraft` directory into a `StateSnapshot`,
-/// pruning world region directories, backups, logs, and non-user quest/translation trees upfront.
+/// Scan an extracted `.minecraft` or `minecraft` directory into a `StateSnapshot`.
+///
+/// Prunes world region directories, backups, logs, and non-user quest/translation trees upfront.
 pub fn snapshot_minecraft_dir(minecraft_dir: &Path, hash_mods: bool) -> Result<StateSnapshot> {
     let mut snap = StateSnapshot::default();
     if !minecraft_dir.is_dir() {
@@ -101,7 +98,10 @@ pub fn snapshot_minecraft_dir(minecraft_dir: &Path, hash_mods: bool) -> Result<S
                 {
                     return false;
                 }
-                if lower.starts_with("saves/") && lower != "saves/nei" && !lower.starts_with("saves/nei/") {
+                if lower.starts_with("saves/")
+                    && lower != "saves/nei"
+                    && !lower.starts_with("saves/nei/")
+                {
                     return false;
                 }
             }
@@ -195,7 +195,7 @@ pub fn snapshot_local_zip(
         {
             let s = String::from_utf8_lossy(&bytes);
             let doc = IniPropsDoc::parse(&s);
-            if let Some(disp) = doc.get_str("displayedModpackVersion") {
+            if let Some(disp) = doc.value_str("displayedModpackVersion") {
                 stamped_pack_ver = extract_gtnh_semver(disp);
             }
             continue;
@@ -216,9 +216,7 @@ pub fn snapshot_local_zip(
             {
                 coremod_ver = Some(v.to_string());
             }
-            if hash_mods
-                && let Ok(bytes) = reader.read_entry_bytes(meta)
-            {
+            if hash_mods && let Ok(bytes) = reader.read_entry_bytes(meta) {
                 let digest = ring::digest::digest(&SHA256, &bytes);
                 snap.mod_hashes.insert(fname, hex::encode(digest.as_ref()));
             }
@@ -427,175 +425,6 @@ fn is_gtnh_2_9_or_newer(version: &str) -> bool {
     major > 2 || (major == 2 && minor >= 9)
 }
 
-#[derive(Debug)]
-pub struct CoalescedZipBatch {
-    pub start: u64,
-    pub end_inclusive: u64,
-    pub items: Vec<(String, ZipEntryMeta)>,
-}
-
-/// Filters Central Directory entries down to genuine user-relevant config files (skipping `DefaultQuests`,
-/// `txloader`, `vendingmachine`, and mod JARs) and coalesces adjacent entries into 1-3 batched HTTP `Range` spans.
-pub fn plan_coalesced_config_batches(
-    entries: Vec<ZipEntryMeta>,
-    total_size: u64,
-    rules: &RulesEngine,
-) -> Vec<CoalescedZipBatch> {
-    if total_size == 0 {
-        return Vec::new();
-    }
-    let mut relevant: Vec<(String, ZipEntryMeta)> = entries
-        .into_iter()
-        .filter_map(|item| {
-            if item.is_dir || item.compressed_size >= 4 * 1024 * 1024 {
-                return None;
-            }
-            let mc_rel = strip_archive_minecraft_prefix(&item.name);
-            if rules.is_noise_file(&mc_rel) || detect_config_format(&mc_rel).is_none() {
-                return None;
-            }
-            Some((mc_rel, item))
-        })
-        .collect();
-
-    relevant.sort_by_key(|(_, m)| m.local_header_offset);
-
-    let mut batches: Vec<CoalescedZipBatch> = Vec::new();
-    for (mc_rel, item) in relevant {
-        let item_start = item.local_header_offset;
-        if item_start >= total_size {
-            continue;
-        }
-        let header_allowance = 384 + item.name.len() as u64;
-        let item_end = (item_start + header_allowance + item.compressed_size).min(total_size) - 1;
-
-        if let Some(last) = batches.last_mut() {
-            let gap = item_start.saturating_sub(last.end_inclusive + 1);
-            let merged_end = last.end_inclusive.max(item_end);
-            let merged_len = merged_end - last.start + 1;
-            if gap <= RANGE_COALESCE_MAX_GAP_BYTES && merged_len <= RANGE_COALESCE_MAX_BATCH_BYTES
-            {
-                last.end_inclusive = merged_end;
-                last.items.push((mc_rel, item));
-                continue;
-            }
-        }
-
-        batches.push(CoalescedZipBatch {
-            start: item_start,
-            end_inclusive: item_end,
-            items: vec![(mc_rel, item)],
-        });
-    }
-    batches
-}
-
-/// Extracts ONLY user-relevant config files (~350 KB across 1-3 coalesced HTTP `Range` requests)
-/// from a remote GTNH `.zip` URL against the ZIP Central Directory, avoiding a 450 MB modpack download!
-pub fn fetch_remote_zip_configs_via_range(url: &str) -> Result<StateSnapshot> {
-    fetch_remote_zip_configs_via_range_with_progress(url, |_, _| {})
-}
-
-pub fn fetch_remote_zip_configs_via_range_with_progress(
-    url: &str,
-    mut on_batch: impl FnMut(usize, usize),
-) -> Result<StateSnapshot> {
-    #[cfg(feature = "http-ureq")]
-    {
-        let agent = build_fast_http_agent();
-        let rules = RulesEngine::default();
-
-        let tail_resp = agent
-            .get(url)
-            .header("Range", "bytes=-131072")
-            .call()
-            .with_context(|| format!("HTTP Range tail request failed for {url}"))?;
-
-        let content_range = tail_resp
-            .headers()
-            .get("Content-Range")
-            .and_then(|h| h.to_str().ok())
-            .map(ToString::to_string);
-        let total_size: u64 = content_range
-            .as_deref()
-            .and_then(|cr| cr.rsplit('/').next())
-            .and_then(|s| s.parse().ok())
-            .context("Server did not return Content-Range total length for ZIP Range read")?;
-
-        let mut tail_buf = Vec::new();
-        tail_resp
-            .into_body()
-            .into_reader()
-            .read_to_end(&mut tail_buf)?;
-
-        let (cd_offset, cd_size) = parse_eocd_from_tail(&tail_buf)
-            .context("Could not find standard ZIP32 EOCD signature in archive tail")?;
-        if cd_offset + cd_size > total_size {
-            bail!("Invalid Central Directory bounds in remote ZIP");
-        }
-
-        let cd_range = format!("bytes={}-{}", cd_offset, cd_offset + cd_size - 1);
-        let mut cd_buf = Vec::new();
-        agent
-            .get(url)
-            .header("Range", &cd_range)
-            .call()?
-            .into_body()
-            .into_reader()
-            .read_to_end(&mut cd_buf)?;
-
-        let entries = parse_central_directory(&cd_buf);
-        let batches = plan_coalesced_config_batches(entries, total_size, &rules);
-        let total_batches = batches.len();
-        let mut snap = StateSnapshot::default();
-
-        for (idx, batch) in batches.into_iter().enumerate() {
-            on_batch(idx + 1, total_batches);
-            let range_hdr = format!("bytes={}-{}", batch.start, batch.end_inclusive);
-            let mut batch_buf = Vec::new();
-            agent
-                .get(url)
-                .header("Range", &range_hdr)
-                .call()?
-                .into_body()
-                .into_reader()
-                .read_to_end(&mut batch_buf)?;
-
-            for (mc_rel, item) in batch.items {
-                let rel_offset = (item.local_header_offset - batch.start) as usize;
-                if rel_offset >= batch_buf.len() {
-                    continue;
-                }
-                let slice = &batch_buf[rel_offset..];
-                if let Some(bytes) = decode_local_zip_entry(
-                    slice,
-                    item.compression_method,
-                    item.compressed_size as usize,
-                ) && let Ok(text) = String::from_utf8(bytes)
-                {
-                    snap.insert_config(&mc_rel, text);
-                }
-            }
-        }
-
-        Ok(snap)
-    }
-    #[cfg(not(feature = "http-ureq"))]
-    {
-        let _ = (
-            url,
-            &mut on_batch,
-            parse_eocd_from_tail,
-            parse_central_directory,
-            decode_local_zip_entry,
-        );
-        let mut dummy = &[0u8][..];
-        let mut v = Vec::new();
-        let _ = dummy.read_to_end(&mut v);
-        bail!("HTTP client disabled")
-    }
-}
-
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut f = File::open(path)?;
     let mut ctx = DigestContext::new(&SHA256);
@@ -610,85 +439,81 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(ctx.finish().as_ref()))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::zip_io::SimpleZipWriter;
-    use std::io::Cursor;
-
-    #[test]
-    fn coalesced_zip_range_batches_skip_quests_and_merge_nearby_configs() {
-        let mut buf = Cursor::new(Vec::new());
-        {
-            let mut zw = SimpleZipWriter::new(&mut buf);
-            zw.add_file(
-                "minecraft/config/GregTech/GregTech.cfg",
-                b"pollution {\n    B:EnablePollution=true\n}\n",
-            )
-            .unwrap();
-            zw.add_file(
-                "minecraft/config/betterquesting/DefaultQuests/Quests/q1.json",
-                b"{\"quest\": 1}",
-            )
-            .unwrap();
-            // Insert >300 KB incompressible non-config mod payload to separate two config clusters
-            let mut rng = 0x1234_5678_9ABC_DEF0u64;
-            let big_mod: Vec<u8> = (0..350 * 1024)
-                .map(|_| {
-                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                    (rng >> 32) as u8
-                })
-                .collect();
-            zw.add_file("minecraft/mods/bigmod-1.0.jar", &big_mod)
-                .unwrap();
-            zw.add_file(
-                "minecraft/serverutilities/serverutilities.cfg",
-                b"world {\n    B:chunk_loading=false\n}\n",
-            )
-            .unwrap();
-            zw.add_file(
-                "minecraft/config/angelica-options.json",
-                b"{\"quality\": {}}",
-            )
-            .unwrap();
-            zw.finish().unwrap();
-        }
-
-        let archive = buf.into_inner();
-        let total_size = archive.len() as u64;
-        let (cd_off, cd_sz) = parse_eocd_from_tail(&archive).unwrap();
-        let entries =
-            parse_central_directory(&archive[cd_off as usize..(cd_off + cd_sz) as usize]);
-
-        let rules = RulesEngine::default();
-        let batches = plan_coalesced_config_batches(entries, total_size, &rules);
-
-        // Expect 2 batches (1 before `bigmod-1.0.jar`, 1 coalescing the 2 configs after it), with `DefaultQuests` excluded!
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].items.len(), 1);
-        assert_eq!(batches[1].items.len(), 2);
-
-        let mut snap = StateSnapshot::default();
-        for b in batches {
-            let batch_slice = &archive[b.start as usize..=b.end_inclusive as usize];
-            for (mc_rel, item) in b.items {
-                let rel = (item.local_header_offset - b.start) as usize;
-                let decoded = decode_local_zip_entry(
-                    &batch_slice[rel..],
-                    item.compression_method,
-                    item.compressed_size as usize,
-                )
-                .unwrap();
-                snap.insert_config(&mc_rel, String::from_utf8(decoded).unwrap());
-            }
-        }
-
-        assert!(snap.get_config("config/GregTech/GregTech.cfg").is_some());
-        assert!(snap.get_config("serverutilities/serverutilities.cfg").is_some());
-        assert!(snap.get_config("config/angelica-options.json").is_some());
-        assert!(
-            snap.get_config("config/betterquesting/DefaultQuests/Quests/q1.json")
-                .is_none()
-        );
+/// Resolve the per-user directory storing downloaded GTNH release `.zip` archives.
+///
+/// Cached archives are reused between baseline capture, upgrade execution, and
+/// subsequent runs until the user chooses to remove them.
+pub fn local_downloads_cache_dir() -> PathBuf {
+    if let Some(proj) = ProjectDirs::from("io.github", "upgradenh", "UpgradeNH") {
+        return proj.cache_dir().join("downloads");
     }
+    PathBuf::from(".upgradenh-cache/downloads")
+}
+
+pub fn cached_release_zip_path(gtnh_version: &str, variant: JavaVariant) -> PathBuf {
+    let safe_ver: String = gtnh_version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    local_downloads_cache_dir().join(format!(
+        "GT_New_Horizons_{safe_ver}_{}.zip",
+        variant.as_slug()
+    ))
+}
+
+/// Ensure the GTNH release `.zip` for `(gtnh_version, variant)` is cached locally.
+///
+/// Reuses an existing valid archive or downloads atomically via a `.part` file.
+pub fn ensure_cached_release_zip(
+    gtnh_version: &str,
+    variant: JavaVariant,
+    download_url: &str,
+    cancel: &CancelToken,
+    on_event: &mut impl FnMut(CoreEvent),
+) -> Result<PathBuf> {
+    let cached_path = cached_release_zip_path(gtnh_version, variant);
+    if cached_path.is_file() && SimpleZipReader::open(&cached_path).is_ok() {
+        on_event(CoreEvent::Phase {
+            title: format!("Using cached GTNH {gtnh_version} release archive"),
+        });
+        return Ok(cached_path);
+    }
+
+    if let Some(parent) = cached_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let part_path = cached_path.with_extension("zip.part");
+    on_event(CoreEvent::Phase {
+        title: format!("Downloading GTNH {gtnh_version} release archive..."),
+    });
+    let res = download_url_to_file_with_progress(download_url, &part_path, cancel, |cur, total| {
+        let cur_mb = cur as f64 / (1024.0 * 1024.0);
+        let item = if total > 0 {
+            let tot_mb = total as f64 / (1024.0 * 1024.0);
+            format!("Downloading GTNH {gtnh_version} ({cur_mb:.1} / {tot_mb:.1} MB)")
+        } else {
+            format!("Downloading GTNH {gtnh_version} ({cur_mb:.1} MB)")
+        };
+        on_event(CoreEvent::Progress {
+            current: cur,
+            total,
+            item,
+        });
+    });
+
+    if let Err(e) = res {
+        let _ = fs::remove_file(&part_path);
+        return Err(e);
+    }
+    if cached_path.exists() {
+        let _ = fs::remove_file(&cached_path);
+    }
+    fs::rename(&part_path, &cached_path)?;
+    Ok(cached_path)
 }

@@ -14,6 +14,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  fmt:
+    name: Format check (nightly rustfmt)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly toolchain for rustfmt
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo +nightly fmt --all -- --check
+
   build-and-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -23,16 +38,13 @@ jobs:
         include:
           - name: Linux (x86_64)
             os: ubuntu-latest
-            artifact_name: upgradenh-linux-x86_64
-            bin_ext: ""
+            target: linux-x86_64
           - name: macOS (arm64)
             os: macos-latest
-            artifact_name: upgradenh-macos-arm64
-            bin_ext: ""
+            target: macos-arm64
           - name: Windows (x86_64 MSVC)
             os: windows-latest
-            artifact_name: upgradenh-windows-x86_64
-            bin_ext: ".exe"
+            target: windows-x86_64
 
     steps:
       - name: Checkout repository
@@ -69,12 +81,42 @@ jobs:
       - name: Build release binaries
         run: cargo build --workspace --release
 
-      - name: Upload release binaries
+      - name: Package release archives (Linux .tar.xz)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          XZ_OPT="-6" tar -C target/release -cJf "dist/upgradenh-${{ matrix.target }}.tar.xz" upgradenh
+          XZ_OPT="-6" tar -C target/release -cJf "dist/upgradenh-cli-${{ matrix.target }}.tar.xz" upgradenh-cli
+
+      - name: Package release archives (macOS .zip)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist
+          zip -9 -j "dist/upgradenh-${{ matrix.target }}.zip" target/release/upgradenh
+          zip -9 -j "dist/upgradenh-cli-${{ matrix.target }}.zip" target/release/upgradenh-cli
+
+      - name: Package release archives (Windows .zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          7z a -tzip -mx=9 "dist/upgradenh-${{ matrix.target }}.zip" target/release/upgradenh.exe
+          7z a -tzip -mx=9 "dist/upgradenh-cli-${{ matrix.target }}.zip" target/release/upgradenh-cli.exe
+
+      - name: Upload GUI release archive
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
-          path: |
-            target/release/upgradenh${{ matrix.bin_ext }}
-            target/release/upgradenh-cli${{ matrix.bin_ext }}
+          name: upgradenh-${{ matrix.target }}
+          path: dist/upgradenh-${{ matrix.target }}.*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload CLI release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: upgradenh-cli-${{ matrix.target }}
+          path: dist/upgradenh-cli-${{ matrix.target }}.*
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14

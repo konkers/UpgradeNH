@@ -1,7 +1,8 @@
-use flate2::read::GzDecoder;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+
+use flate2::read::GzDecoder;
 
 #[derive(Debug, Clone, Default)]
 pub struct LevelDatSummary {
@@ -29,7 +30,7 @@ pub fn read_level_dat(path: &Path) -> Option<LevelDatSummary> {
     let mut buf = Vec::new();
     if decoder.read_to_end(&mut buf).is_err() {
         // Fallback: uncompressed NBT in unit tests
-        buf = std::fs::read(path).ok()?;
+        buf = fs::read(path).ok()?;
     }
 
     let mut summary = LevelDatSummary::default();

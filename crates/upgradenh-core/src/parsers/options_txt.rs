@@ -1,6 +1,8 @@
-use crate::plan::SettingValue;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::ops::Range;
+
+use crate::plan::SettingValue;
 
 /// Lossless parser & patcher for `options.txt`, `optionsnf.txt`, `optionsof.txt`, `defaultoptions.txt`,
 /// and `defaultkeys.txt` (`key:value` per line, where `value` may include modifier suffixes like `16:SHIFT`),
@@ -34,7 +36,11 @@ impl OptionsTxtDoc {
             } else {
                 line_end
             };
-            let next_offset = if line_end < total { line_end + 1 } else { total };
+            let next_offset = if line_end < total {
+                line_end + 1
+            } else {
+                total
+            };
 
             let line = &input[line_start..content_end];
             let trimmed = line.trim();
@@ -81,7 +87,7 @@ impl OptionsTxtDoc {
             }
         }
 
-        replacements.sort_by_key(|a| std::cmp::Reverse(a.0.start));
+        replacements.sort_by_key(|a| Reverse(a.0.start));
         let mut out = self.raw.clone();
         for (span, rep) in replacements {
             out.replace_range(span, &rep);

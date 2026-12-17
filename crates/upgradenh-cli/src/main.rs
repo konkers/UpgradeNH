@@ -1,23 +1,28 @@
-use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
-use console::style;
-use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use console::style;
+use indicatif::{ProgressBar, ProgressStyle};
 use upgradenh_core::baseline::pipeline::{
     BaselineRepoIndex, CaptureOptions, capture_baseline_bundle, compute_sync_plan,
     update_baseline_repo_index,
 };
-use upgradenh_core::launcher::{detect_gtnh_version, detect_java_variant, resolve_minecraft_subdir};
+use upgradenh_core::launcher::{
+    detect_gtnh_version, detect_java_variant, resolve_minecraft_subdir,
+};
+use upgradenh_core::parsers::options_txt;
 use upgradenh_core::release::{
     default_mmc_zip_urls, fetch_gtnh_versions_catalog, snapshot_local_zip,
 };
 use upgradenh_core::{
     BackupsPolicy, CancelToken, CoreEvent, JavaVariant, MergeDisposition, PlanOptions,
-    TargetSource, UpgradePlan, build_upgrade_plan, discover_instances, execute_upgrade_plan,
-    record_clean_instance_snapshot,
+    PrismCaptureStatus, ResolutionChoice, TargetSource, UpgradePlan, build_upgrade_plan,
+    check_required_baselines, discover_instances, execute_upgrade_plan,
+    finalize_prism_baseline_capture, poll_prism_baseline_status, prepare_prism_baseline_instance,
 };
 
 #[derive(Parser)]
@@ -125,11 +130,6 @@ enum Commands {
     Apply {
         #[arg(long)]
         plan: PathBuf,
-    },
-
-    /// Record a clean post-first-launch `.upgradenh/baseline.json` snapshot inside an instance
-    Snapshot {
-        instance: PathBuf,
     },
 
     /// Companion `upgradenh-baselines` CI pipeline subcommands (sync-plan, capture, update-index)
@@ -268,15 +268,6 @@ fn main() -> Result<()> {
             print_plan_summary(&plan);
             run_executor(&plan)
         }
-        Commands::Snapshot { instance } => {
-            let count = record_clean_instance_snapshot(&instance)?;
-            println!(
-                "{} Recorded clean baseline snapshot ({count} config files) in {}",
-                style("✓").green().bold(),
-                instance.join(".upgradenh/baseline.json").display()
-            );
-            Ok(())
-        }
         Commands::Baseline { action } => cmd_baseline(action),
     }
 }
@@ -341,30 +332,124 @@ fn run_planner(
 ) -> Result<UpgradePlan> {
     let source_path = resolve_source_arg(from)?;
     let target = resolve_target_arg(to, to_version, variant)?;
+    let plan_opts = PlanOptions {
+        new_instance_name: name,
+        output_parent_dir: output_dir,
+        old_baseline_bundle_path: old_baseline,
+        old_release_zip_path: old_zip,
+        new_baseline_bundle_path: new_baseline,
+        excluded_saves,
+        backups_policy: Some(if include_backups {
+            BackupsPolicy::ReflinkOrCopy
+        } else {
+            BackupsPolicy::Skip
+        }),
+    };
+
+    let check = check_required_baselines(&source_path, &target, &plan_opts)?;
+    if !check.missing.is_empty() {
+        println!(
+            "\n{} Clean first-launch baselines are required before planning:",
+            style("!").yellow().bold()
+        );
+        for missing in &check.missing {
+            println!(
+                "  • {} — GTNH {} ({})",
+                missing.role.label(),
+                style(&missing.gtnh_version).cyan().bold(),
+                missing.java_variant.display_name()
+            );
+            if !prompt_yes_no(
+                &format!(
+                    "  Create clean Prism instance `UpgradeNH Baseline ({})` now? [Y/n]: ",
+                    missing.gtnh_version
+                ),
+                true,
+            )? {
+                bail!(
+                    "Clean first-launch baseline required for GTNH {} before upgrading.",
+                    missing.gtnh_version
+                );
+            }
+            let prep_pb = spinner(&format!(
+                "Preparing clean Prism instance for GTNH {}...",
+                missing.gtnh_version
+            ));
+            let prepared = prepare_prism_baseline_instance(
+                missing,
+                &check.prism_instances_dir,
+                &CancelToken::new(),
+                |ev| match ev {
+                    CoreEvent::Phase { title } => prep_pb.set_message(title),
+                    CoreEvent::Progress { item, .. } => prep_pb.set_message(item),
+                    _ => {}
+                },
+            )?;
+            prep_pb.finish_and_clear();
+            println!(
+                "\n{} Created `{}` in {}",
+                style("✓").green().bold(),
+                style(&prepared.instance_display_name).cyan().bold(),
+                prepared.instance_dir.display()
+            );
+            println!(
+                "  1. Open Prism Launcher and launch `{}`.",
+                prepared.instance_display_name
+            );
+            println!("  2. Wait until the Minecraft Main Menu finishes loading.");
+            println!("  3. Click Quit Game to close Minecraft cleanly.");
+            loop {
+                print!("  Press Enter once you have launched and quit the game: ");
+                io::stdout().flush()?;
+                let mut line = String::new();
+                io::stdin().read_line(&mut line)?;
+                match poll_prism_baseline_status(&prepared) {
+                    PrismCaptureStatus::ReadyToCapture { config_count } => {
+                        let delete_temp = if prepared.created_by_upgradenh {
+                            prompt_yes_no(
+                                &format!(
+                                    "  Detected {config_count} config files. Delete temporary `{}` Prism instance after capturing? [Y/n]: ",
+                                    prepared.instance_display_name
+                                ),
+                                true,
+                            )?
+                        } else {
+                            false
+                        };
+                        let saved = finalize_prism_baseline_capture(&prepared, delete_temp)?;
+                        println!(
+                            "{} Captured and cached GTNH {} baseline at {}",
+                            style("✓").green().bold(),
+                            missing.gtnh_version,
+                            style(saved.display()).cyan()
+                        );
+                        break;
+                    }
+                    PrismCaptureStatus::Running => {
+                        println!(
+                            "  {} Minecraft appears to still be running — please quit the game first.",
+                            style("!").yellow().bold()
+                        );
+                    }
+                    PrismCaptureStatus::WaitingForLaunch => {
+                        println!(
+                            "  {} `options.txt` not found yet — please launch `{}` to the Main Menu and quit.",
+                            style("!").yellow().bold(),
+                            prepared.instance_display_name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let pb = spinner("Inspecting instance and computing 4-way semantic merge...");
 
-    let plan = build_upgrade_plan(
-        &source_path,
-        target,
-        &PlanOptions {
-            new_instance_name: name,
-            output_parent_dir: output_dir,
-            old_baseline_bundle_path: old_baseline,
-            old_release_zip_path: old_zip,
-            new_baseline_bundle_path: new_baseline,
-            excluded_saves,
-            backups_policy: Some(if include_backups {
-                BackupsPolicy::ReflinkOrCopy
-            } else {
-                BackupsPolicy::Skip
-            }),
-        },
-        |ev| {
-            if let CoreEvent::Phase { title } = ev {
-                pb.set_message(title);
-            }
-        },
-    )?;
+    let plan = build_upgrade_plan(&source_path, target, &plan_opts, |ev| {
+        if let CoreEvent::Phase { title } = ev {
+            pb.set_message(title);
+        }
+    })?;
     pb.finish_and_clear();
     Ok(plan)
 }
@@ -452,16 +537,17 @@ fn print_plan_summary(plan: &UpgradePlan) {
     );
     println!(
         "  Output Directory : {}",
-        plan.output_parent_dir.join(&plan.new_instance_name).display()
+        plan.output_parent_dir
+            .join(&plan.new_instance_name)
+            .display()
     );
     println!(
         "  Old Baseline     : {}",
         style(&plan.baseline_quality.old_source_description).dim()
     );
     println!(
-        "  New Baseline     : {} ({} unchanged mod JARs proven invariant)",
-        style(&plan.baseline_quality.new_source_description).dim(),
-        plan.baseline_quality.unchanged_mod_count
+        "  New Baseline     : {}",
+        style(&plan.baseline_quality.new_source_description).dim()
     );
 
     for warn in &plan.version_warnings {
@@ -520,12 +606,11 @@ fn print_plan_summary(plan: &UpgradePlan) {
     }
 
     println!(
-        "\n  {} ({} keep yours, {} keybindings, {} conflicts, {} first-boot diffs):",
+        "\n  {} ({} keep yours, {} keybindings, {} conflicts):",
         style("Smart Settings Merge").bold(),
         plan.applied_user_setting_count(),
         plan.keybinding_change_count(),
-        plan.conflict_count(),
-        plan.uncertain_count()
+        plan.conflict_count()
     );
     for file in &plan.setting_diffs {
         println!("    {}", style(&file.rel_path).cyan());
@@ -534,32 +619,19 @@ fn print_plan_summary(plan: &UpgradePlan) {
                 MergeDisposition::CarryUserValue => style("KEEP_YOURS").green(),
                 MergeDisposition::KeepNewDefault => style("USE_NEW_DEF").dim(),
                 MergeDisposition::Conflict(choice) => {
-                    if choice == upgradenh_core::ResolutionChoice::CarryUser {
+                    if choice == ResolutionChoice::CarryUser {
                         style("CONFLICT->YOURS").yellow().bold()
                     } else {
                         style("CONFLICT->NEW").yellow().bold()
-                    }
-                }
-                MergeDisposition::UncertainFirstLaunch(choice) => {
-                    if choice == upgradenh_core::ResolutionChoice::CarryUser {
-                        style("1ST_BOOT->YOURS").magenta()
-                    } else {
-                        style("1ST_BOOT->NEW").magenta()
                     }
                 }
             };
             let old_s = c
                 .old_baseline
                 .as_ref()
-                .map(|v| {
-                    upgradenh_core::parsers::options_txt::format_setting_value_for_ui(
-                        &file.rel_path,
-                        &c.key,
-                        v,
-                    )
-                })
+                .map(|v| options_txt::format_setting_value_for_ui(&file.rel_path, &c.key, v))
                 .unwrap_or_else(|| "1st-boot".into());
-            let yours_s = upgradenh_core::parsers::options_txt::format_setting_value_for_ui(
+            let yours_s = options_txt::format_setting_value_for_ui(
                 &file.rel_path,
                 &c.key,
                 &c.effective_user_value,
@@ -567,13 +639,7 @@ fn print_plan_summary(plan: &UpgradePlan) {
             let new_s = c
                 .new_default
                 .as_ref()
-                .map(|v| {
-                    upgradenh_core::parsers::options_txt::format_setting_value_for_ui(
-                        &file.rel_path,
-                        &c.key,
-                        v,
-                    )
-                })
+                .map(|v| options_txt::format_setting_value_for_ui(&file.rel_path, &c.key, v))
                 .unwrap_or_else(|| "1st-boot".into());
             println!(
                 "      [{status}] {:<44} old={old_s} | yours={} | new_default={new_s}",
@@ -603,10 +669,7 @@ fn interactive_refine_plan(plan: &mut UpgradePlan) -> Result<()> {
 
     for file in &mut plan.setting_diffs {
         for change in &mut file.changes {
-            if matches!(
-                change.disposition,
-                MergeDisposition::Conflict(_) | MergeDisposition::UncertainFirstLaunch(_)
-            ) {
+            if matches!(change.disposition, MergeDisposition::Conflict(_)) {
                 let old_s = change
                     .old_baseline
                     .as_ref()
@@ -765,8 +828,7 @@ fn cmd_baseline(action: BaselineCommands) -> Result<()> {
             index,
             cdn_base,
         } => {
-            let updated =
-                update_baseline_repo_index(&baselines_dir, &index, cdn_base.as_deref())?;
+            let updated = update_baseline_repo_index(&baselines_dir, &index, cdn_base.as_deref())?;
             println!(
                 "{} Updated {} ({} tracked GTNH versions)",
                 style("✓").green().bold(),

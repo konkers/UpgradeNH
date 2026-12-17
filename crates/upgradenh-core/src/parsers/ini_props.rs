@@ -1,6 +1,8 @@
-use crate::plan::SettingValue;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::ops::Range;
+
+use crate::plan::SettingValue;
 
 /// Lossless INI / `.properties` parser & patcher for `instance.cfg`, `saves/NEI/client.cfg`,
 /// and `serverutilities/server/ranks.txt`.
@@ -32,7 +34,11 @@ impl IniPropsDoc {
             } else {
                 line_end
             };
-            let next_offset = if line_end < total { line_end + 1 } else { total };
+            let next_offset = if line_end < total {
+                line_end + 1
+            } else {
+                total
+            };
 
             let line = &input[line_start..content_end];
             let trimmed = line.trim();
@@ -70,7 +76,8 @@ impl IniPropsDoc {
         }
     }
 
-    pub fn get_str(&self, key: &str) -> Option<&str> {
+    /// The scalar string value for `key`, if present.
+    pub fn value_str(&self, key: &str) -> Option<&str> {
         self.entries.get(key).map(|(v, _)| v.as_str())
     }
 
@@ -98,7 +105,7 @@ impl IniPropsDoc {
             }
         }
 
-        replacements.sort_by_key(|a| std::cmp::Reverse(a.0.start));
+        replacements.sort_by_key(|a| Reverse(a.0.start));
         let mut out = self.raw.clone();
         for (span, rep) in replacements {
             out.replace_range(span, &rep);

@@ -1,6 +1,8 @@
-use crate::plan::SettingValue;
-use serde_json::Value;
 use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::plan::SettingValue;
 
 /// Parser & merger for JSON and JourneyMap comment-prefixed `.config` JSON files.
 #[derive(Debug, Clone)]
@@ -68,7 +70,10 @@ fn flatten_json(prefix: &str, value: &Value, out: &mut BTreeMap<String, SettingV
             }
         }
         Value::Array(arr) => {
-            if arr.iter().all(|v| v.is_string() || v.is_number() || v.is_boolean()) {
+            if arr
+                .iter()
+                .all(|v| v.is_string() || v.is_number() || v.is_boolean())
+            {
                 let items = arr.iter().map(scalar_json_to_string).collect();
                 out.insert(prefix.to_string(), SettingValue::List(items));
             } else {

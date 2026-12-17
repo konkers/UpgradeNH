@@ -1,3 +1,14 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
+
 use crate::baseline::{
     BASELINE_SCHEMA_VERSION, BaselineBundle, BaselineMetadata, read_bundle_zst, write_bundle_zst,
 };
@@ -8,15 +19,6 @@ use crate::release::{
     snapshot_minecraft_dir,
 };
 use crate::zip_io::extract_zip_to_instance_dir;
-use anyhow::{Context, Result, bail};
-use chrono::Utc;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
-use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BaselineRepoIndex {
@@ -146,14 +148,14 @@ pub fn capture_baseline_bundle(opts: &CaptureOptions) -> Result<BaselineIndexRec
 }
 
 fn capture_inner(work_dir: &Path, opts: &CaptureOptions) -> Result<BaselineIndexRecord> {
-    let zip_path = if opts.zip_source.starts_with("http://") || opts.zip_source.starts_with("https://")
-    {
-        let dl_path = work_dir.join("pack.zip");
-        download_url_to_file(&opts.zip_source, &dl_path)?;
-        dl_path
-    } else {
-        PathBuf::from(&opts.zip_source)
-    };
+    let zip_path =
+        if opts.zip_source.starts_with("http://") || opts.zip_source.starts_with("https://") {
+            let dl_path = work_dir.join("pack.zip");
+            download_url_to_file(&opts.zip_source, &dl_path)?;
+            dl_path
+        } else {
+            PathBuf::from(&opts.zip_source)
+        };
 
     let source_zip_sha256 = sha256_file(&zip_path)?;
     let (shipped_snap, _, _) = snapshot_local_zip(&zip_path, true)?;
@@ -263,15 +265,16 @@ fn run_headless_first_launch_and_wait(
 
         if crash_dir.is_dir()
             && let Ok(mut entries) = fs::read_dir(&crash_dir)
-                && let Some(Ok(crash)) = entries.next() {
-                    let _ = child.kill();
-                    let snippet = fs::read_to_string(crash.path()).unwrap_or_default();
-                    bail!(
-                        "Minecraft crashed during baseline capture ({}):\n{}",
-                        crash.path().display(),
-                        snippet.lines().take(25).collect::<Vec<_>>().join("\n")
-                    );
-                }
+            && let Some(Ok(crash)) = entries.next()
+        {
+            let _ = child.kill();
+            let snippet = fs::read_to_string(crash.path()).unwrap_or_default();
+            bail!(
+                "Minecraft crashed during baseline capture ({}):\n{}",
+                crash.path().display(),
+                snippet.lines().take(25).collect::<Vec<_>>().join("\n")
+            );
+        }
 
         let log_body = fs::read_to_string(&fml_log)
             .or_else(|_| fs::read_to_string(&latest_log))
@@ -385,31 +388,32 @@ pub fn update_baseline_repo_index(
                     continue;
                 }
                 if let Ok(bundle) = read_bundle_zst(path)
-                    && let Some(meta) = bundle.metadata {
-                        let lfs_sha256 = sha256_file(path)?;
-                        let size_bytes = head.len() as u64;
-                        let mut rec = BaselineIndexRecord {
-                            bundle_rel_path: format!(
-                                "baselines/{}/{}.bundle.zst",
-                                meta.gtnh_version,
-                                meta.java_variant.as_slug()
-                            ),
-                            gtnh_version: meta.gtnh_version.clone(),
-                            java_variant: meta.java_variant,
-                            schema_version: meta.schema_version,
-                            lfs_sha256,
-                            size_bytes,
-                            cdn_download_url: None,
-                            source_zip_sha256: meta.source_zip_sha256,
-                            captured_at_utc: meta.captured_at_utc,
-                        };
-                        attach_cdn_url(&mut rec, cdn_base_url);
-                        index
-                            .versions
-                            .entry(meta.gtnh_version)
-                            .or_default()
-                            .insert(meta.java_variant.as_slug().to_string(), rec);
-                    }
+                    && let Some(meta) = bundle.metadata
+                {
+                    let lfs_sha256 = sha256_file(path)?;
+                    let size_bytes = head.len() as u64;
+                    let mut rec = BaselineIndexRecord {
+                        bundle_rel_path: format!(
+                            "baselines/{}/{}.bundle.zst",
+                            meta.gtnh_version,
+                            meta.java_variant.as_slug()
+                        ),
+                        gtnh_version: meta.gtnh_version.clone(),
+                        java_variant: meta.java_variant,
+                        schema_version: meta.schema_version,
+                        lfs_sha256,
+                        size_bytes,
+                        cdn_download_url: None,
+                        source_zip_sha256: meta.source_zip_sha256,
+                        captured_at_utc: meta.captured_at_utc,
+                    };
+                    attach_cdn_url(&mut rec, cdn_base_url);
+                    index
+                        .versions
+                        .entry(meta.gtnh_version)
+                        .or_default()
+                        .insert(meta.java_variant.as_slug().to_string(), rec);
+                }
             }
         }
     }

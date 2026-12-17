@@ -1,5 +1,14 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use walkdir::WalkDir;
+
 use crate::baseline::{
-    BaselineBundle, load_local_instance_baseline, read_bundle_zst, save_local_instance_baseline,
+    BASELINE_SCHEMA_VERSION, BaselineBundle, BaselineMetadata, load_cached_baseline_bundle,
+    local_baseline_cache_dir, read_bundle_zst, save_cached_baseline_bundle,
 };
 use crate::cow::reflink_or_copy;
 use crate::launcher::{
@@ -12,23 +21,16 @@ use crate::parsers::nbt_level::read_level_dat;
 use crate::parsers::options_txt::{OptionsTxtDoc, vanilla_1_7_10_defaults};
 use crate::parsers::{parse_settings_map, patch_settings_content};
 use crate::plan::{
-    BackupsPolicy, BaselineProvenance, CancelToken, CoreEvent, CustomModAssessment,
-    DataActionKind, DataTransferAction, DefaultServerListAction, JavaVariant, LauncherKind,
-    SettingValue, TargetSource, UpgradePlan, UpgradeReceipt, UpgradeWarning,
-    WorldMigrationSelection,
+    BackupsPolicy, BaselineCheckResult, BaselineProvenance, BaselineRole, CancelToken, CoreEvent,
+    CustomModAssessment, DataActionKind, DataTransferAction, DefaultServerListAction, JavaVariant,
+    LauncherConfigPatch, LauncherKind, MissingBaseline, PrismCaptureStatus, SettingValue,
+    TargetSource, UpgradePlan, UpgradeReceipt, UpgradeWarning, WorldMigrationSelection,
 };
 use crate::release::{
-    StateSnapshot, download_url_to_file_with_progress,
-    fetch_remote_zip_configs_via_range_with_progress, normalize_rel_path, sha256_file,
-    snapshot_local_zip, snapshot_minecraft_dir,
+    StateSnapshot, default_mmc_zip_urls, ensure_cached_release_zip, local_downloads_cache_dir,
+    normalize_rel_path, snapshot_minecraft_dir,
 };
 use crate::zip_io::extract_zip_to_instance_dir_with_progress;
-use anyhow::{Context, Result, bail};
-use chrono::Utc;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Default)]
 pub struct PlanOptions {
@@ -42,6 +44,358 @@ pub struct PlanOptions {
     pub new_baseline_bundle_path: Option<PathBuf>,
     pub excluded_saves: Vec<String>,
     pub backups_policy: Option<BackupsPolicy>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedBaselineInstance {
+    pub missing: MissingBaseline,
+    pub instance_dir: PathBuf,
+    pub instance_display_name: String,
+    pub shipped_snapshot: StateSnapshot,
+    pub created_by_upgradenh: bool,
+}
+
+/// Check whether clean first-launch baselines exist for both the source and target.
+///
+/// Any missing baseline is returned so the GUI or CLI can guide the user through launching
+/// and quitting a clean Prism instance to construct and cache it.
+pub fn check_required_baselines(
+    source_dir: &Path,
+    target: &TargetSource,
+    opts: &PlanOptions,
+) -> Result<BaselineCheckResult> {
+    let source = inspect_instance_dir(source_dir)?;
+    let prism_instances_dir = opts
+        .output_parent_dir
+        .clone()
+        .or_else(|| source.root_dir.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let mut missing = Vec::new();
+
+    // 1. Check source (V1) baseline
+    let old_ready = if let Some(ref p) = opts.old_baseline_bundle_path {
+        Some(format!("Bundle {}", p.display()))
+    } else if let Some(ref v1) = source.gtnh_version
+        && load_cached_baseline_bundle(v1, source.java_variant).is_some()
+    {
+        Some(format!("Cached GTNH {v1} baseline"))
+    } else {
+        let ver_str = source
+            .gtnh_version
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        let zip_url = source.gtnh_version.as_deref().map(|v| {
+            let (j8, j17) = default_mmc_zip_urls(v);
+            match source.java_variant {
+                JavaVariant::Java8 => j8,
+                _ => j17,
+            }
+        });
+        missing.push(MissingBaseline {
+            role: BaselineRole::OldSource,
+            gtnh_version: ver_str,
+            java_variant: source.java_variant,
+            zip_url,
+            local_zip_path: opts.old_release_zip_path.clone(),
+            existing_unlaunched_dir: None,
+        });
+        None
+    };
+
+    // 2. Check target (V2) baseline
+    let target_ver = target.version_label();
+    let target_var = target.java_variant();
+    let new_ready = if let Some(ref p) = opts.new_baseline_bundle_path {
+        Some(format!("Bundle {}", p.display()))
+    } else if matches!(
+        target,
+        TargetSource::ExistingInstance {
+            has_launched: true,
+            ..
+        }
+    ) {
+        Some(format!("Pre-launched GTNH {target_ver} instance"))
+    } else if load_cached_baseline_bundle(&target_ver, target_var).is_some() {
+        Some(format!("Cached GTNH {target_ver} baseline"))
+    } else {
+        let (zip_url, local_zip_path, existing_unlaunched_dir) = match target {
+            TargetSource::RemoteRelease { download_url, .. } => {
+                (Some(download_url.clone()), None, None)
+            }
+            TargetSource::LocalArchive { zip_path, .. } => (None, Some(zip_path.clone()), None),
+            TargetSource::ExistingInstance { root_dir, .. } => (None, None, Some(root_dir.clone())),
+        };
+        missing.push(MissingBaseline {
+            role: BaselineRole::NewTarget,
+            gtnh_version: target_ver,
+            java_variant: target_var,
+            zip_url,
+            local_zip_path,
+            existing_unlaunched_dir,
+        });
+        None
+    };
+
+    Ok(BaselineCheckResult {
+        source,
+        old_ready,
+        new_ready,
+        missing,
+        prism_instances_dir,
+    })
+}
+
+/// Creates (or reuses) a clean Prism Launcher instance for a missing GTNH baseline so the user can
+/// launch it to the Main Menu and quit cleanly.
+pub fn prepare_prism_baseline_instance(
+    missing: &MissingBaseline,
+    prism_instances_dir: &Path,
+    cancel: &CancelToken,
+    mut on_event: impl FnMut(CoreEvent),
+) -> Result<PreparedBaselineInstance> {
+    if let Some(ref unlaunched_dir) = missing.existing_unlaunched_dir {
+        let mc_dir = resolve_minecraft_subdir(unlaunched_dir);
+        let shipped = snapshot_minecraft_dir(&mc_dir, false)?;
+        let display_name = unlaunched_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("GTNH {}", missing.gtnh_version));
+        return Ok(PreparedBaselineInstance {
+            missing: missing.clone(),
+            instance_dir: unlaunched_dir.clone(),
+            instance_display_name: display_name,
+            shipped_snapshot: shipped,
+            created_by_upgradenh: false,
+        });
+    }
+
+    let safe_ver: String = missing
+        .gtnh_version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let folder_name = format!(
+        "UpgradeNH-Baseline-{safe_ver}-{}",
+        missing.java_variant.as_slug()
+    );
+    let display_name = format!("UpgradeNH Baseline ({})", missing.gtnh_version);
+    let instance_dir = prism_instances_dir.join(&folder_name);
+
+    if instance_dir.join("instance.cfg").is_file() {
+        let mc_dir = resolve_minecraft_subdir(&instance_dir);
+        let shipped = snapshot_minecraft_dir(&mc_dir, false)?;
+        return Ok(PreparedBaselineInstance {
+            missing: missing.clone(),
+            instance_dir,
+            instance_display_name: display_name,
+            shipped_snapshot: shipped,
+            created_by_upgradenh: true,
+        });
+    }
+
+    fs::create_dir_all(prism_instances_dir)?;
+    let staging_dir = prism_instances_dir.join(format!(
+        ".upgradenh-baseline-staging-{}",
+        Utc::now().timestamp_millis()
+    ));
+    fs::create_dir_all(&staging_dir)?;
+
+    let extract_res = (|| -> Result<()> {
+        if let Some(ref local_zip) = missing.local_zip_path {
+            on_event(CoreEvent::Phase {
+                title: format!("Unpacking GTNH {} archive...", missing.gtnh_version),
+            });
+            extract_zip_to_instance_dir_with_progress(
+                local_zip,
+                &staging_dir,
+                cancel,
+                |cur, total| {
+                    on_event(CoreEvent::Progress {
+                        current: cur,
+                        total,
+                        item: format!(
+                            "Unpacking GTNH {} ({cur}/{total} files)",
+                            missing.gtnh_version
+                        ),
+                    });
+                },
+            )?;
+        } else if let Some(ref url) = missing.zip_url {
+            let cached_zip = ensure_cached_release_zip(
+                &missing.gtnh_version,
+                missing.java_variant,
+                url,
+                cancel,
+                &mut on_event,
+            )?;
+
+            on_event(CoreEvent::Phase {
+                title: format!("Unpacking GTNH {} archive...", missing.gtnh_version),
+            });
+            extract_zip_to_instance_dir_with_progress(
+                &cached_zip,
+                &staging_dir,
+                cancel,
+                |cur, total| {
+                    on_event(CoreEvent::Progress {
+                        current: cur,
+                        total,
+                        item: format!(
+                            "Unpacking GTNH {} ({cur}/{total} files)",
+                            missing.gtnh_version
+                        ),
+                    });
+                },
+            )?;
+        } else {
+            bail!(
+                "No download URL or local .zip archive available to create a clean GTNH {} instance.",
+                missing.gtnh_version
+            );
+        }
+
+        let icfg_path = staging_dir.join("instance.cfg");
+        if icfg_path.is_file() {
+            let raw = fs::read_to_string(&icfg_path)?;
+            let patched = apply_launcher_patch_to_instance_cfg(
+                &raw,
+                &display_name,
+                &LauncherConfigPatch::default(),
+            )?;
+            fs::write(&icfg_path, patched)?;
+        }
+
+        if instance_dir.exists() {
+            fs::remove_dir_all(&instance_dir)?;
+        }
+        fs::rename(&staging_dir, &instance_dir)?;
+        Ok(())
+    })();
+
+    if extract_res.is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    extract_res?;
+
+    let mc_dir = resolve_minecraft_subdir(&instance_dir);
+    let shipped_snapshot = snapshot_minecraft_dir(&mc_dir, false)?;
+
+    Ok(PreparedBaselineInstance {
+        missing: missing.clone(),
+        instance_dir,
+        instance_display_name: display_name,
+        shipped_snapshot,
+        created_by_upgradenh: true,
+    })
+}
+
+/// Returns `true` when Minecraft 1.7.10 / Forge has completed a clean first launch.
+/// Note: Minecraft 1.7.10 does not write `options.txt` if the user quits from the Main Menu without
+/// opening Options, so we also accept a completed `logs/latest.log` (`Stopping!`) or FML load completion.
+fn has_completed_first_launch(mc_dir: &Path) -> bool {
+    if mc_dir.join("options.txt").is_file() {
+        return true;
+    }
+    let latest_path = mc_dir.join("logs/latest.log");
+    if let Ok(latest) = fs::read_to_string(&latest_path) {
+        return latest.contains("Stopping!");
+    }
+    if let Ok(fml) = fs::read_to_string(mc_dir.join("logs/fml-client-latest.log"))
+        && fml.contains("Forge Mod Loader has successfully loaded")
+    {
+        return true;
+    }
+    false
+}
+
+/// Poll whether the user has launched and cleanly exited the prepared Prism baseline instance.
+pub fn poll_prism_baseline_status(prepared: &PreparedBaselineInstance) -> PrismCaptureStatus {
+    let mc_dir = resolve_minecraft_subdir(&prepared.instance_dir);
+    let is_locked = check_instance_not_locked(&prepared.instance_dir).is_err();
+    if is_locked {
+        return PrismCaptureStatus::Running;
+    }
+
+    if has_completed_first_launch(&mc_dir) {
+        let config_count = WalkDir::new(mc_dir.join("config"))
+            .max_depth(3)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .count()
+            + usize::from(mc_dir.join("options.txt").is_file());
+        return PrismCaptureStatus::ReadyToCapture { config_count };
+    }
+
+    if mc_dir.join("logs/latest.log").is_file()
+        || mc_dir.join("logs/fml-client-latest.log").is_file()
+    {
+        return PrismCaptureStatus::Running;
+    }
+
+    PrismCaptureStatus::WaitingForLaunch
+}
+
+/// Captures the post-first-launch baseline from a launched & exited Prism instance, saves it to the
+/// local baseline cache, and optionally removes the temporary Prism instance folder.
+pub fn finalize_prism_baseline_capture(
+    prepared: &PreparedBaselineInstance,
+    delete_temp_instance: bool,
+) -> Result<PathBuf> {
+    check_instance_not_locked(&prepared.instance_dir)?;
+    let mc_dir = resolve_minecraft_subdir(&prepared.instance_dir);
+    if !has_completed_first_launch(&mc_dir) {
+        bail!(
+            "First launch has not completed yet in {}. Please launch `{}` in Prism Launcher until the Main Menu loads, then quit cleanly before capturing.",
+            mc_dir.display(),
+            prepared.instance_display_name
+        );
+    }
+
+    let first_launch = snapshot_minecraft_dir(&mc_dir, true)?;
+    let bundle = BaselineBundle {
+        metadata: Some(BaselineMetadata {
+            schema_version: BASELINE_SCHEMA_VERSION,
+            gtnh_version: prepared.missing.gtnh_version.clone(),
+            java_variant: prepared.missing.java_variant,
+            source_zip_url: prepared
+                .missing
+                .zip_url
+                .clone()
+                .or_else(|| {
+                    prepared
+                        .missing
+                        .local_zip_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                })
+                .unwrap_or_default(),
+            source_zip_sha256: String::new(),
+            upgradenh_version: env!("CARGO_PKG_VERSION").to_string(),
+            captured_at_utc: Utc::now().to_rfc3339(),
+        }),
+        shipped: prepared.shipped_snapshot.clone(),
+        first_launch,
+    };
+
+    let saved_path = save_cached_baseline_bundle(
+        &prepared.missing.gtnh_version,
+        prepared.missing.java_variant,
+        &bundle,
+    )?;
+
+    if delete_temp_instance && prepared.created_by_upgradenh {
+        let _ = fs::remove_dir_all(&prepared.instance_dir);
+    }
+
+    Ok(saved_path)
 }
 
 /// Phase 2 Planner: Inspects `$U_1$`, resolves `$B_1$` and `$B_2$`, enumerates worlds + sidecar sizes,
@@ -59,13 +413,13 @@ pub fn build_upgrade_plan(
     let rules = RulesEngine::default();
 
     let user_old = snapshot_minecraft_dir(&source.minecraft_dir, true)?;
-    let old_local_snapshot = load_local_instance_baseline(&source.root_dir, &source.minecraft_dir);
 
     on_event(CoreEvent::Phase {
         title: "Resolving old & target configuration baselines".into(),
     });
-    let (old_bundle, old_desc) = resolve_old_baseline(&source.gtnh_version, opts)?;
-    let (new_bundle, new_desc) = resolve_new_baseline(&target, opts, &mut on_event)?;
+    let (old_bundle, old_desc) =
+        resolve_old_baseline(&source.gtnh_version, source.java_variant, opts)?;
+    let (new_bundle, new_desc) = resolve_new_baseline(&target, opts)?;
 
     // Version & Java architecture transition warnings
     let mut version_warnings = Vec::new();
@@ -78,14 +432,15 @@ pub fn build_upgrade_plan(
     }
     if let (Some(v1), v2) = (&source.gtnh_version, target.version_label())
         && let (Some(m1), Some(m2)) = (minor_ver_num(v1), minor_ver_num(&v2))
-            && m2 > m1 + 1 {
-                version_warnings.push(UpgradeWarning {
+        && m2 > m1 + 1
+    {
+        version_warnings.push(UpgradeWarning {
                     code: "MAJOR_VERSION_JUMP".into(),
                     message: format!(
                         "Jumping across multiple GTNH minor releases ({v1} -> {v2}); the GTNH Wiki recommends loading worlds incrementally through intermediate minor releases if legacy mod migrations (e.g. < 2.6 FTBUtilities -> ServerUtilities) apply."
                     ),
                 });
-            }
+    }
 
     // Enumerate single-player saves + coupled companion sizes (JourneyMap SP + NEI local)
     on_event(CoreEvent::Phase {
@@ -98,37 +453,49 @@ pub fn build_upgrade_plan(
     let data_actions = discover_data_actions(&source.minecraft_dir, backups_policy);
 
     // Audit user-added mods (`U1/mods \ Z1/mods`) & check whether DefaultServerList was disabled
-    let custom_mods = assess_custom_mods(&user_old, &old_bundle, &new_bundle, target_variant, &rules);
-    let default_server_list =
-        detect_disabled_default_server_list(&source.minecraft_dir, &user_old);
+    let custom_mods =
+        assess_custom_mods(&user_old, &old_bundle, &new_bundle, target_variant, &rules);
+    let default_server_list = detect_disabled_default_server_list(&source.minecraft_dir, &user_old);
 
     // Sanitize launcher `instance.cfg`
-    let launcher_patch =
-        plan_launcher_patch(&source.root_dir, target_variant, &rules.obsolete_java8_jvm_prefixes);
+    let launcher_patch = plan_launcher_patch(
+        &source.root_dir,
+        target_variant,
+        &rules.obsolete_java8_jvm_prefixes,
+    );
 
-    // Compute 4-way smart settings diff
+    // Compute exact 3-way smart settings diff using required clean baselines
     on_event(CoreEvent::Phase {
-        title: "Computing 4-way semantic settings diff".into(),
+        title: "Computing semantic settings diff".into(),
     });
-    let (setting_diffs, unchanged_mod_count) = compute_smart_settings_plan(&MergeInputs {
+    let setting_diffs = compute_smart_settings_plan(&MergeInputs {
         rules: &rules,
         old_bundle: &old_bundle,
-        old_local_snapshot: old_local_snapshot.as_ref(),
         user_old: &user_old,
         new_bundle: &new_bundle,
         source_variant: source.java_variant,
         target_variant,
     });
 
-    let default_name = opts.new_instance_name.clone().unwrap_or_else(|| {
-        format!("GTNH-{}", target.version_label())
-    });
     let output_parent_dir = opts.output_parent_dir.clone().unwrap_or_else(|| {
         source
             .root_dir
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf()
+    });
+    let default_name = opts.new_instance_name.clone().unwrap_or_else(|| {
+        let base = format!("GTNH-{}", target.version_label());
+        if !output_parent_dir.join(&base).exists() {
+            return base;
+        }
+        for n in 2..=999 {
+            let candidate = format!("{base}-{n}");
+            if !output_parent_dir.join(&candidate).exists() {
+                return candidate;
+            }
+        }
+        base
     });
 
     Ok(UpgradePlan {
@@ -137,13 +504,8 @@ pub fn build_upgrade_plan(
         source,
         target,
         baseline_quality: BaselineProvenance {
-            old_source_description: if old_local_snapshot.is_some() {
-                format!("{old_desc} + local .upgradenh/baseline.json (100% exact)")
-            } else {
-                old_desc
-            },
+            old_source_description: old_desc,
             new_source_description: new_desc,
-            unchanged_mod_count,
         },
         version_warnings,
         worlds,
@@ -156,103 +518,61 @@ pub fn build_upgrade_plan(
 }
 
 fn resolve_old_baseline(
-    _source_ver: &Option<String>,
+    source_ver: &Option<String>,
+    source_variant: JavaVariant,
     opts: &PlanOptions,
 ) -> Result<(BaselineBundle, String)> {
     if let Some(ref bundle_path) = opts.old_baseline_bundle_path {
         let b = read_bundle_zst(bundle_path)?;
         return Ok((b, format!("Bundle {}", bundle_path.display())));
     }
-    if let Some(ref zip_path) = opts.old_release_zip_path {
-        let (shipped, _, _) = snapshot_local_zip(zip_path, true)?;
-        return Ok((
-            BaselineBundle {
-                metadata: None,
-                shipped,
-                first_launch: StateSnapshot::default(),
-            },
-            format!("Archive {}", zip_path.display()),
-        ));
+    if let Some(ver) = source_ver
+        && let Some(cached) = load_cached_baseline_bundle(ver, source_variant)
+    {
+        return Ok((cached, format!("Cached GTNH {ver} baseline")));
     }
-    Ok((
-        BaselineBundle::default(),
-        "No external V1 archive supplied (using Default-Configs & Unchanged-Mod Invariant)".into(),
-    ))
+    bail!(
+        "Clean first-launch baseline required for source GTNH {}. Capture a baseline first before building the upgrade plan.",
+        source_ver.as_deref().unwrap_or("unknown")
+    );
 }
 
 fn resolve_new_baseline(
     target: &TargetSource,
     opts: &PlanOptions,
-    on_event: &mut impl FnMut(CoreEvent),
 ) -> Result<(BaselineBundle, String)> {
     if let Some(ref bundle_path) = opts.new_baseline_bundle_path {
         let b = read_bundle_zst(bundle_path)?;
         return Ok((b, format!("Bundle {}", bundle_path.display())));
     }
-    match target {
-        TargetSource::LocalArchive { zip_path, .. } => {
-            let (shipped, _, _) = snapshot_local_zip(zip_path, true)?;
-            Ok((
-                BaselineBundle {
-                    metadata: None,
-                    shipped,
-                    first_launch: StateSnapshot::default(),
-                },
-                format!("Target ZIP {}", zip_path.display()),
-            ))
-        }
-        TargetSource::ExistingInstance {
-            root_dir,
-            has_launched,
-            ..
-        } => {
-            let mc_dir = resolve_minecraft_subdir(root_dir);
-            let snap = snapshot_minecraft_dir(&mc_dir, true)?;
-            let bundle = if *has_launched {
-                BaselineBundle {
-                    metadata: None,
-                    shipped: snap.clone(),
-                    first_launch: snap,
-                }
-            } else {
-                BaselineBundle {
-                    metadata: None,
-                    shipped: snap,
-                    first_launch: StateSnapshot::default(),
-                }
-            };
-            Ok((bundle, format!("Existing V2 instance {}", root_dir.display())))
-        }
-        TargetSource::RemoteRelease {
-            download_url,
-            gtnh_version,
-            ..
-        } => {
-            on_event(CoreEvent::Phase {
-                title: format!("Fetching GTNH {gtnh_version} config baseline via HTTP Range..."),
-            });
-            let ver_label = gtnh_version.clone();
-            let shipped = fetch_remote_zip_configs_via_range_with_progress(
-                download_url,
-                |cur, total| {
-                    on_event(CoreEvent::Phase {
-                        title: format!(
-                            "Fetching GTNH {ver_label} config baseline (chunk {cur}/{total})..."
-                        ),
-                    });
-                },
-            )
-            .unwrap_or_default();
-            Ok((
-                BaselineBundle {
-                    metadata: None,
-                    shipped,
-                    first_launch: StateSnapshot::default(),
-                },
-                format!("Remote HTTP Range ZIP ({gtnh_version})"),
-            ))
-        }
+    let target_ver = target.version_label();
+    let target_var = target.java_variant();
+
+    if let TargetSource::ExistingInstance {
+        root_dir,
+        has_launched: true,
+        ..
+    } = target
+    {
+        let mc_dir = resolve_minecraft_subdir(root_dir);
+        let snap = snapshot_minecraft_dir(&mc_dir, true)?;
+        return Ok((
+            BaselineBundle {
+                metadata: None,
+                shipped: snap.clone(),
+                first_launch: snap,
+            },
+            format!("Existing V2 instance {}", root_dir.display()),
+        ));
     }
+
+    if let Some(cached) = load_cached_baseline_bundle(&target_ver, target_var) {
+        return Ok((cached, format!("Cached GTNH {target_ver} baseline")));
+    }
+
+    bail!(
+        "Clean first-launch baseline required for target GTNH {target_ver}. Capture a baseline first before building the upgrade plan."
+    );
 }
 
 fn discover_worlds(minecraft_dir: &Path, excluded: &[String]) -> Vec<WorldMigrationSelection> {
@@ -551,9 +871,6 @@ fn execute_in_staging(
         mc
     };
 
-    // Snapshot clean V2 config baseline BEFORE applying user settings so future V2 -> V3 upgrades have 100% exact B2!
-    let clean_target_baseline = snapshot_minecraft_dir(&target_mc_dir, false)?;
-
     // 2. Migrate selected single-player worlds + coupled companion directories
     let selected_worlds: Vec<&WorldMigrationSelection> =
         plan.worlds.iter().filter(|w| w.selected).collect();
@@ -571,10 +888,21 @@ fn execute_in_staging(
         for world in &selected_worlds {
             check_cancelled(cancel)?;
             let label = format!("world `{}`", world.display_name);
-            let src_world = plan.source.minecraft_dir.join("saves").join(&world.folder_name);
+            let src_world = plan
+                .source
+                .minecraft_dir
+                .join("saves")
+                .join(&world.folder_name);
             let dst_world = target_mc_dir.join("saves").join(&world.folder_name);
             if src_world.is_dir() {
-                copy_tree_with_progress(&src_world, &dst_world, &label, cancel, &mut counters, on_event)?;
+                copy_tree_with_progress(
+                    &src_world,
+                    &dst_world,
+                    &label,
+                    cancel,
+                    &mut counters,
+                    on_event,
+                )?;
             }
 
             // Coupled JourneyMap SP map & NEI per-world subsets
@@ -677,7 +1005,11 @@ fn execute_in_staging(
 
     // 4. Copy opted-in user custom mods
     for custom in plan.custom_mods.iter().filter(|m| m.enabled) {
-        let src_mod = plan.source.minecraft_dir.join("mods").join(&custom.file_name);
+        let src_mod = plan
+            .source
+            .minecraft_dir
+            .join("mods")
+            .join(&custom.file_name);
         let dst_mod = target_mc_dir.join("mods").join(&custom.file_name);
         if src_mod.is_file() && !dst_mod.exists() {
             reflink_or_copy_single(&src_mod, &dst_mod, &mut counters)?;
@@ -762,15 +1094,18 @@ fn execute_in_staging(
         fs::write(&target_instance_cfg, patched_icfg)?;
     }
 
-    // 7. Record `.upgradenh/baseline.json` and `.upgradenh/receipt.json`
-    save_local_instance_baseline(staging_dir, &clean_target_baseline)?;
+    // 7. Record `.upgradenh/receipt.json`
+    fs::create_dir_all(staging_dir.join(".upgradenh"))?;
 
     let receipt = UpgradeReceipt {
         upgraded_at_utc: Utc::now().to_rfc3339(),
         new_instance_dir: final_dir.to_path_buf(),
         source_name: plan.source.name.clone(),
         target_version: plan.target.version_label(),
-        migrated_worlds: selected_worlds.iter().map(|w| w.folder_name.clone()).collect(),
+        migrated_worlds: selected_worlds
+            .iter()
+            .map(|w| w.folder_name.clone())
+            .collect(),
         applied_settings_count,
         disabled_default_server_list,
         used_cow_reflinks: counters.reflinked,
@@ -836,31 +1171,24 @@ fn materialize_target_base(
                 on_event,
             )?;
         }
-        TargetSource::RemoteRelease { download_url, .. } => {
-            let tmp_zip = staging_dir.join(".download.zip");
-            on_event(CoreEvent::Phase {
-                title: format!("Downloading GTNH {ver} release archive..."),
-            });
-            download_url_to_file_with_progress(download_url, &tmp_zip, cancel, |cur, total| {
-                let cur_mb = cur as f64 / (1024.0 * 1024.0);
-                let item = if total > 0 {
-                    let tot_mb = total as f64 / (1024.0 * 1024.0);
-                    format!("Downloading GTNH {ver} ({cur_mb:.1} / {tot_mb:.1} MB)")
-                } else {
-                    format!("Downloading GTNH {ver} ({cur_mb:.1} MB)")
-                };
-                on_event(CoreEvent::Progress {
-                    current: cur,
-                    total,
-                    item,
-                });
-            })?;
+        TargetSource::RemoteRelease {
+            download_url,
+            gtnh_version,
+            java_variant,
+        } => {
+            let cached_zip = ensure_cached_release_zip(
+                gtnh_version,
+                *java_variant,
+                download_url,
+                cancel,
+                on_event,
+            )?;
 
             on_event(CoreEvent::Phase {
                 title: format!("Unpacking GTNH {ver} archive..."),
             });
             extract_zip_to_instance_dir_with_progress(
-                &tmp_zip,
+                &cached_zip,
                 staging_dir,
                 cancel,
                 |cur, total| {
@@ -871,7 +1199,6 @@ fn materialize_target_base(
                     });
                 },
             )?;
-            let _ = fs::remove_file(&tmp_zip);
         }
     }
     Ok(())
@@ -974,11 +1301,7 @@ fn copy_tree_filtered_with_progress(
     Ok(())
 }
 
-fn reflink_or_copy_single(
-    src: &Path,
-    dst: &Path,
-    counters: &mut TransferCounters,
-) -> Result<()> {
+fn reflink_or_copy_single(src: &Path, dst: &Path, counters: &mut TransferCounters) -> Result<()> {
     if reflink_or_copy(src, dst)? {
         counters.reflinked += 1;
     } else {
@@ -998,7 +1321,11 @@ fn find_case_insensitive_child(root: &Path, rel_path: &str) -> Option<PathBuf> {
         let entries = fs::read_dir(&cur).ok()?;
         let mut matched = None;
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().eq_ignore_ascii_case(seg) {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(seg)
+            {
                 matched = Some(entry.path());
                 break;
             }
@@ -1068,7 +1395,7 @@ fn detect_disabled_default_server_list(
         });
     }
 
-    if let Some(raw_cfg) = user_old.get_config("config/defaultserverlist.cfg") {
+    if let Some(raw_cfg) = user_old.config("config/defaultserverlist.cfg") {
         let values = ForgeCfgDoc::parse(raw_cfg).values();
         let cfg_disabled = values.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("general.B:enabled")
@@ -1124,12 +1451,158 @@ fn disable_default_server_list_in_mods(target_mods_dir: &Path) -> Result<bool> {
     Ok(disabled_any)
 }
 
-/// Records a clean post-first-launch `.upgradenh/baseline.json` snapshot for an existing instance (`upgradenh snapshot`).
-pub fn record_clean_instance_snapshot(instance_dir: &Path) -> Result<usize> {
-    let meta = inspect_instance_dir(instance_dir)?;
-    let snap = snapshot_minecraft_dir(&meta.minecraft_dir, true)?;
-    let count = snap.configs.len();
-    save_local_instance_baseline(&meta.root_dir, &snap)?;
-    let _ = sha256_file;
-    Ok(count)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupItemKind {
+    CachedReleaseZip,
+    TempBaselineInstance,
+    CachedBaselineBundle,
+}
+
+#[derive(Debug, Clone)]
+pub struct CleanupItem {
+    pub kind: CleanupItemKind,
+    pub label: String,
+    pub detail: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub selected: bool,
+}
+
+/// Discover cached release `.zip` archives, temporary baseline instances, and cached baselines.
+///
+/// Downloaded archives and temporary instances are selected for removal by default;
+/// cached baselines are unselected by default.
+pub fn discover_cleanup_items(instances_dir: Option<&Path>) -> Vec<CleanupItem> {
+    let mut items = Vec::new();
+
+    // 1. Cached downloaded GTNH release archives (default ON)
+    let downloads_dir = local_downloads_cache_dir();
+    if let Ok(entries) = fs::read_dir(&downloads_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let lower = fname.to_ascii_lowercase();
+            if !lower.ends_with(".zip") && !lower.ends_with(".zip.part") {
+                continue;
+            }
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let is_part = lower.ends_with(".zip.part");
+            items.push(CleanupItem {
+                kind: CleanupItemKind::CachedReleaseZip,
+                label: fname,
+                detail: if is_part {
+                    "Incomplete download fragment".into()
+                } else {
+                    "Downloaded GTNH release archive — uncheck to keep for future runs".into()
+                },
+                path,
+                size_bytes,
+                selected: true,
+            });
+        }
+    }
+
+    // 2. Leftover temporary `UpgradeNH-Baseline-*` Prism instances (default ON)
+    if let Some(inst_dir) = instances_dir
+        && let Ok(entries) = fs::read_dir(inst_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("UpgradeNH-Baseline-") {
+                continue;
+            }
+            let size_bytes = dir_size_bytes(&path);
+            items.push(CleanupItem {
+                kind: CleanupItemKind::TempBaselineInstance,
+                label: name,
+                detail: "Temporary Prism instance used for clean baseline capture".into(),
+                path,
+                size_bytes,
+                selected: true,
+            });
+        }
+    }
+
+    // 3. Cached clean first-launch baseline bundles (default OFF)
+    let baselines_dir = local_baseline_cache_dir();
+    if baselines_dir.is_dir() {
+        for entry in WalkDir::new(&baselines_dir)
+            .min_depth(1)
+            .max_depth(3)
+            .into_iter()
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path().to_path_buf();
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !fname.ends_with(".bundle.zst") {
+                continue;
+            }
+            let version = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "unknown".into());
+            let variant = fname.trim_end_matches(".bundle.zst");
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            items.push(CleanupItem {
+                kind: CleanupItemKind::CachedBaselineBundle,
+                label: format!("GTNH {version} ({variant}) baseline"),
+                detail: "Cached clean first-launch baseline — keep to skip baseline capture on future upgrades".into(),
+                path,
+                size_bytes,
+                selected: false,
+            });
+        }
+    }
+
+    items.sort_by(|a, b| {
+        cleanup_kind_rank(a.kind)
+            .cmp(&cleanup_kind_rank(b.kind))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    items
+}
+
+fn cleanup_kind_rank(kind: CleanupItemKind) -> u8 {
+    match kind {
+        CleanupItemKind::CachedReleaseZip => 0,
+        CleanupItemKind::TempBaselineInstance => 1,
+        CleanupItemKind::CachedBaselineBundle => 2,
+    }
+}
+
+/// Remove all selected cleanup items and return `(removed_count, freed_bytes)`.
+pub fn execute_cleanup_items(items: &[CleanupItem]) -> Result<(usize, u64)> {
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for item in items.iter().filter(|i| i.selected) {
+        if !item.path.exists() {
+            continue;
+        }
+        if item.path.is_dir() {
+            fs::remove_dir_all(&item.path)
+                .with_context(|| format!("Failed to delete directory {}", item.path.display()))?;
+        } else {
+            fs::remove_file(&item.path)
+                .with_context(|| format!("Failed to delete file {}", item.path.display()))?;
+            if item.kind == CleanupItemKind::CachedBaselineBundle
+                && let Some(parent) = item.path.parent()
+            {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        removed += 1;
+        freed += item.size_bytes;
+    }
+    Ok((removed, freed))
 }

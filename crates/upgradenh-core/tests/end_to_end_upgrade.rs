@@ -1,15 +1,18 @@
 use std::fs::{self, File};
 use std::time::Duration;
+
 use tempfile::tempdir;
 use upgradenh_core::baseline::pipeline::{
     BaselineRepoIndex, CaptureOptions, capture_baseline_bundle, compute_sync_plan,
     update_baseline_repo_index,
 };
 use upgradenh_core::baseline::{BaselineBundle, write_bundle_zst};
-use upgradenh_core::release::GtnhReleaseEntry;
+use upgradenh_core::release::{self, GtnhReleaseEntry};
 use upgradenh_core::zip_io::SimpleZipWriter;
 use upgradenh_core::{
-    CancelToken, JavaVariant, PlanOptions, TargetSource, build_upgrade_plan, execute_upgrade_plan,
+    CancelToken, JavaVariant, PlanOptions, PrismCaptureStatus, TargetSource, build_upgrade_plan,
+    check_required_baselines, execute_upgrade_plan, finalize_prism_baseline_capture,
+    poll_prism_baseline_status, prepare_prism_baseline_instance,
 };
 
 #[test]
@@ -45,11 +48,31 @@ fn full_end_to_end_upgrade_and_selective_save_filtering() {
     // Worlds
     fs::write(old_mc.join("saves/MainWorld/level.dat"), b"dummy").unwrap();
     fs::write(old_mc.join("saves/CreativeTest/level.dat"), b"dummy").unwrap();
-    fs::write(old_mc.join("saves/NEI/global/bookmarks.ini"), "item=gregtech:meta.item\n").unwrap();
-    fs::write(old_mc.join("saves/NEI/local/MainWorld/world.ini"), "main=1\n").unwrap();
-    fs::write(old_mc.join("saves/NEI/local/CreativeTest/world.ini"), "creative=1\n").unwrap();
-    fs::write(old_mc.join("journeymap/data/sp/MainWorld/tile.png"), b"pngdata").unwrap();
-    fs::write(old_mc.join("journeymap/data/sp/CreativeTest/tile.png"), b"pngdata").unwrap();
+    fs::write(
+        old_mc.join("saves/NEI/global/bookmarks.ini"),
+        "item=gregtech:meta.item\n",
+    )
+    .unwrap();
+    fs::write(
+        old_mc.join("saves/NEI/local/MainWorld/world.ini"),
+        "main=1\n",
+    )
+    .unwrap();
+    fs::write(
+        old_mc.join("saves/NEI/local/CreativeTest/world.ini"),
+        "creative=1\n",
+    )
+    .unwrap();
+    fs::write(
+        old_mc.join("journeymap/data/sp/MainWorld/tile.png"),
+        b"pngdata",
+    )
+    .unwrap();
+    fs::write(
+        old_mc.join("journeymap/data/sp/CreativeTest/tile.png"),
+        b"pngdata",
+    )
+    .unwrap();
     fs::write(old_mc.join("visualprospecting/client/ores.dat"), b"veins").unwrap();
 
     // User mods: 1 pack mod, 1 OptiFine (incompatible with Angelica), 1 custom QoL mod, plus disabled DefaultServerList
@@ -93,7 +116,7 @@ fn full_end_to_end_upgrade_and_selective_save_filtering() {
         .insert_config("config/defaultkeys.txt", "key_jm.fullscreen:36\n".into());
     b1.shipped.mod_hashes.insert(
         "gregtech-5.09.50.jar".into(),
-        upgradenh_core::release::sha256_file(&old_mc.join("mods/gregtech-5.09.50.jar")).unwrap(),
+        release::sha256_file(&old_mc.join("mods/gregtech-5.09.50.jar")).unwrap(),
     );
     let b1_path = dir.path().join("gtnh-2.7.4-java8.bundle.zst");
     write_bundle_zst(&b1_path, &b1).unwrap();
@@ -117,11 +140,8 @@ fn full_end_to_end_upgrade_and_selective_save_filtering() {
             .unwrap();
         zw.add_file("minecraft/mods/angelica-1.0.0.jar", b"angelica")
             .unwrap();
-        zw.add_file(
-            "minecraft/mods/defaultserverlist-1.7.4.jar",
-            b"dsl280",
-        )
-        .unwrap();
+        zw.add_file("minecraft/mods/defaultserverlist-1.7.4.jar", b"dsl280")
+            .unwrap();
         zw.add_file(
             "minecraft/serverutilities/serverutilities.cfg",
             b"# Official GTNH 2.8.0 SU Header\nworld {\n    B:chunk_claiming=false\n    B:chunk_loading=false\n    B:new_28_feature=true\n}\n",
@@ -132,30 +152,90 @@ fn full_end_to_end_upgrade_and_selective_save_filtering() {
             b"# GT 2.8.0\npollution {\n    B:EnablePollution=true\n    I:newThreshold=5000\n}\n",
         )
         .unwrap();
-        zw.add_file("minecraft/config/defaultkeys.txt", b"key_jm.fullscreen:36\n")
-            .unwrap();
-        zw.add_file("minecraft/config/modpack-update", b"")
-            .unwrap();
+        zw.add_file(
+            "minecraft/config/defaultkeys.txt",
+            b"key_jm.fullscreen:36\n",
+        )
+        .unwrap();
+        zw.add_file("minecraft/config/modpack-update", b"").unwrap();
         zw.finish().unwrap();
     }
 
+    let target_source = TargetSource::LocalArchive {
+        zip_path: v2_zip_path,
+        gtnh_version: Some("2.8.0".into()),
+        java_variant: JavaVariant::Java17To25,
+    };
+
+    // Verify clean baselines are required by default when V2's first-launch baseline is missing!
+    let missing_err = build_upgrade_plan(
+        &old_inst,
+        target_source.clone(),
+        &PlanOptions {
+            new_instance_name: Some("GTNH-2.8.0-Upgraded".into()),
+            output_parent_dir: Some(instances_dir.clone()),
+            old_baseline_bundle_path: Some(b1_path.clone()),
+            excluded_saves: vec!["CreativeTest".into()],
+            ..Default::default()
+        },
+        |_| {},
+    );
+    assert!(
+        missing_err.is_err(),
+        "build_upgrade_plan must require clean baselines by default"
+    );
+
+    // Exercise the guided Prism baseline capture flow for the missing V2 baseline
+    let check = check_required_baselines(
+        &old_inst,
+        &target_source,
+        &PlanOptions {
+            output_parent_dir: Some(instances_dir.clone()),
+            old_baseline_bundle_path: Some(b1_path.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(check.missing.len(), 1);
+    let prepared = prepare_prism_baseline_instance(
+        &check.missing[0],
+        &instances_dir,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        poll_prism_baseline_status(&prepared),
+        PrismCaptureStatus::WaitingForLaunch
+    );
+    // Simulate the user launching & quitting `UpgradeNH Baseline (2.8.0)` in Prism Launcher
+    fs::write(
+        prepared.instance_dir.join("minecraft/options.txt"),
+        "fov:0.0\nkey_jm.fullscreen:36\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        poll_prism_baseline_status(&prepared),
+        PrismCaptureStatus::ReadyToCapture { .. }
+    ));
+    let b2_cached_path = finalize_prism_baseline_capture(&prepared, true).unwrap();
+    assert!(!prepared.instance_dir.exists());
+
     let plan = build_upgrade_plan(
         &old_inst,
-        TargetSource::LocalArchive {
-            zip_path: v2_zip_path,
-            gtnh_version: Some("2.8.0".into()),
-            java_variant: JavaVariant::Java17To25,
-        },
+        target_source,
         &PlanOptions {
             new_instance_name: Some("GTNH-2.8.0-Upgraded".into()),
             output_parent_dir: Some(instances_dir.clone()),
             old_baseline_bundle_path: Some(b1_path),
+            new_baseline_bundle_path: Some(b2_cached_path.clone()),
             excluded_saves: vec!["CreativeTest".into()],
             ..Default::default()
         },
         |_| {},
     )
     .unwrap();
+    let _ = fs::remove_file(&b2_cached_path);
 
     // OptiFine must be flagged incompatible & disabled; MyCustomHud enabled
     let optifine = plan
@@ -177,7 +257,11 @@ fn full_end_to_end_upgrade_and_selective_save_filtering() {
 
     // 1. Selected world & coupled data migrated; excluded world & coupled data skipped!
     assert!(new_mc.join("saves/MainWorld/level.dat").is_file());
-    assert!(new_mc.join("journeymap/data/sp/MainWorld/tile.png").is_file());
+    assert!(
+        new_mc
+            .join("journeymap/data/sp/MainWorld/tile.png")
+            .is_file()
+    );
     assert!(new_mc.join("saves/NEI/local/MainWorld/world.ini").is_file());
     assert!(new_mc.join("saves/NEI/global/bookmarks.ini").is_file());
     assert!(!new_mc.join("saves/CreativeTest").exists());
@@ -216,7 +300,7 @@ fn full_end_to_end_upgrade_and_selective_save_filtering() {
         "DefaultServerList should be automatically disabled in upgraded instance"
     );
     assert!(receipt.disabled_default_server_list);
-    assert!(new_root.join(".upgradenh/baseline.json").is_file());
+    assert!(new_root.join(".upgradenh/receipt.json").is_file());
 }
 
 #[test]

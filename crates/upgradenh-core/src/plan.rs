@@ -1,7 +1,8 @@
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
@@ -213,19 +214,9 @@ pub enum SettingClass {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BaselineOrigin {
-    LocalSnapshot,
     FirstLaunchIndex,
     ShippedArchive,
     DefaultConfigsMod,
-    UnchangedModInvariant,
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Confidence {
-    Exact,
-    High,
-    Heuristic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,16 +230,13 @@ pub enum MergeDisposition {
     CarryUserValue,
     KeepNewDefault,
     Conflict(ResolutionChoice),
-    UncertainFirstLaunch(ResolutionChoice),
 }
 
 impl MergeDisposition {
     pub fn should_apply_user(&self) -> bool {
         matches!(
             self,
-            Self::CarryUserValue
-                | Self::Conflict(ResolutionChoice::CarryUser)
-                | Self::UncertainFirstLaunch(ResolutionChoice::CarryUser)
+            Self::CarryUserValue | Self::Conflict(ResolutionChoice::CarryUser)
         )
     }
 
@@ -260,7 +248,6 @@ impl MergeDisposition {
         };
         *self = match *self {
             Self::Conflict(_) => Self::Conflict(choice),
-            Self::UncertainFirstLaunch(_) => Self::UncertainFirstLaunch(choice),
             Self::CarryUserValue if !carry_user => Self::KeepNewDefault,
             Self::KeepNewDefault if carry_user => Self::CarryUserValue,
             other => other,
@@ -277,7 +264,6 @@ pub struct SettingChange {
     pub effective_user_value: SettingValue,
     pub new_default: Option<SettingValue>,
     pub category: SettingClass,
-    pub confidence: Confidence,
     pub disposition: MergeDisposition,
     pub note: Option<String>,
 }
@@ -293,7 +279,6 @@ pub struct FileSettingPlan {
 pub struct BaselineProvenance {
     pub old_source_description: String,
     pub new_source_description: String,
-    pub unchanged_mod_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,14 +310,6 @@ impl UpgradePlan {
             .iter()
             .flat_map(|f| &f.changes)
             .filter(|c| matches!(c.disposition, MergeDisposition::Conflict(_)))
-            .count()
-    }
-
-    pub fn uncertain_count(&self) -> usize {
-        self.setting_diffs
-            .iter()
-            .flat_map(|f| &f.changes)
-            .filter(|c| matches!(c.disposition, MergeDisposition::UncertainFirstLaunch(_)))
             .count()
     }
 
@@ -368,4 +345,45 @@ pub struct UpgradeReceipt {
     pub disabled_default_server_list: bool,
     pub used_cow_reflinks: usize,
     pub copied_files: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BaselineRole {
+    OldSource,
+    NewTarget,
+}
+
+impl BaselineRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OldSource => "Current Version (Source)",
+            Self::NewTarget => "Target Version (Upgrade)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissingBaseline {
+    pub role: BaselineRole,
+    pub gtnh_version: String,
+    pub java_variant: JavaVariant,
+    pub zip_url: Option<String>,
+    pub local_zip_path: Option<PathBuf>,
+    pub existing_unlaunched_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BaselineCheckResult {
+    pub source: InstanceMetadata,
+    pub old_ready: Option<String>,
+    pub new_ready: Option<String>,
+    pub missing: Vec<MissingBaseline>,
+    pub prism_instances_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrismCaptureStatus {
+    WaitingForLaunch,
+    Running,
+    ReadyToCapture { config_count: usize },
 }

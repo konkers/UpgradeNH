@@ -1,12 +1,14 @@
-use crate::plan::CancelToken;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
 use anyhow::{Context, Result, bail};
 use crc32fast::Hasher as Crc32Hasher;
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
-use std::fs::{self, File};
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+
+use crate::plan::CancelToken;
 
 #[derive(Debug, Clone)]
 pub struct ZipEntryMeta {
@@ -167,7 +169,7 @@ impl<W: Write + Seek> SimpleZipWriter<W> {
     }
 }
 
-pub fn parse_eocd_from_tail(tail: &[u8]) -> Option<(u64, u64)> {
+fn parse_eocd_from_tail(tail: &[u8]) -> Option<(u64, u64)> {
     if tail.len() < 22 {
         return None;
     }
@@ -183,7 +185,7 @@ pub fn parse_eocd_from_tail(tail: &[u8]) -> Option<(u64, u64)> {
     None
 }
 
-pub fn parse_central_directory(cd: &[u8]) -> Vec<ZipEntryMeta> {
+fn parse_central_directory(cd: &[u8]) -> Vec<ZipEntryMeta> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos + 46 <= cd.len() && cd[pos..pos + 4] == [0x50, 0x4b, 0x01, 0x02] {
@@ -217,7 +219,7 @@ pub fn parse_central_directory(cd: &[u8]) -> Vec<ZipEntryMeta> {
     out
 }
 
-pub fn decode_local_zip_entry(slice: &[u8], method: u16, comp_size: usize) -> Option<Vec<u8>> {
+fn decode_local_zip_entry(slice: &[u8], method: u16, comp_size: usize) -> Option<Vec<u8>> {
     if slice.len() < 30 || slice[0..4] != [0x50, 0x4b, 0x03, 0x04] {
         return None;
     }

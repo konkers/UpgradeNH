@@ -1,19 +1,15 @@
-pub mod forge_cfg;
-pub mod ini_props;
-pub mod json_cfg;
-pub mod nbt_level;
-pub mod options_txt;
-
-use crate::plan::{ConfigFormat, SettingValue};
-use forge_cfg::ForgeCfgDoc;
-use ini_props::IniPropsDoc;
-use json_cfg::JsonCfgDoc;
-use options_txt::OptionsTxtDoc;
 use std::collections::BTreeMap;
 
-/// Classifies normalized relative paths (from `.minecraft/`) into their semantic config format.
+use crate::parsers::forge_cfg::ForgeCfgDoc;
+use crate::parsers::ini_props::IniPropsDoc;
+use crate::parsers::json_cfg::JsonCfgDoc;
+use crate::parsers::options_txt::OptionsTxtDoc;
+use crate::plan::{ConfigFormat, SettingValue};
+
+/// Classify a normalized `.minecraft/` relative path into its config format.
 pub fn detect_config_format(rel_path: &str) -> Option<ConfigFormat> {
     let lower = rel_path.to_ascii_lowercase();
+
     if lower == "options.txt"
         || lower == "optionsnf.txt"
         || lower == "optionsof.txt"
@@ -47,6 +43,7 @@ pub fn detect_config_format(rel_path: &str) -> Option<ConfigFormat> {
     None
 }
 
+/// Parse a configuration file into a key-value map of settings.
 pub fn parse_settings_map(
     format: ConfigFormat,
     content: &str,
@@ -59,6 +56,7 @@ pub fn parse_settings_map(
     }
 }
 
+/// Apply setting updates to a target configuration file while preserving formatting.
 pub fn patch_settings_content(
     format: ConfigFormat,
     target_content: &str,

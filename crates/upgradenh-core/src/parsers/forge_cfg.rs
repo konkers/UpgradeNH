@@ -1,6 +1,8 @@
-use crate::plan::SettingValue;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::ops::Range;
+
+use crate::plan::SettingValue;
 
 /// Lossless Minecraft Forge 1.7.10 `.cfg` parser and span-preserving surgical patcher.
 ///
@@ -45,7 +47,11 @@ impl ForgeCfgDoc {
             } else {
                 line_end
             };
-            let next_offset = if line_end < total { line_end + 1 } else { total };
+            let next_offset = if line_end < total {
+                line_end + 1
+            } else {
+                total
+            };
 
             let line = &input[line_start..content_end];
             let trimmed = line.trim();
@@ -112,8 +118,7 @@ impl ForgeCfgDoc {
                     let prop_name = unquote_prop(rest[..lt_idx_in_rest].trim());
                     let canonical_key = build_canonical_key(&category_stack, type_tag, &prop_name);
                     // Everything between the end of this line (after `<`) and the closing `>` line
-                    let lt_byte_in_line =
-                        line_start + leading_ws_len + 2 + lt_idx_in_rest + 1;
+                    let lt_byte_in_line = line_start + leading_ws_len + 2 + lt_idx_in_rest + 1;
                     let after_lt = rest[lt_idx_in_rest + 1..].trim();
                     if let Some(inline_gt) = after_lt.strip_suffix('>') {
                         let items: Vec<String> = inline_gt
@@ -208,7 +213,7 @@ impl ForgeCfgDoc {
             }
         }
 
-        replacements.sort_by_key(|a| std::cmp::Reverse(a.0.start));
+        replacements.sort_by_key(|a| Reverse(a.0.start));
         let mut out = self.raw.clone();
         for (span, replacement) in replacements {
             out.replace_range(span, &replacement);
@@ -255,10 +260,7 @@ fn find_list_open(s: &str) -> Option<usize> {
 }
 
 fn unquote_category(raw: &str) -> String {
-    raw.trim()
-        .trim_matches('"')
-        .trim()
-        .to_string()
+    raw.trim().trim_matches('"').trim().to_string()
 }
 
 fn unquote_prop(raw: &str) -> String {

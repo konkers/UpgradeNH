@@ -46,7 +46,7 @@ UpgradeNH/
     │       ├── release/            # GTNH version detection & downloads.gtnewhorizons.com client
     │       │   ├── mod.rs
     │       │   ├── catalog.rs      # versions.json client & local cache
-    │       │   └── range_zip.rs    # HTTP Range ZIP reader (extracts configs without full JAR download)
+    │       │   └── release.rs      # versions.json catalog & release ZIP downloading / snapshotting
     │       ├── baseline/           # Baseline providers (Z_1, L_1, Z_2, L_2) & CI capture pipeline
     │       │   ├── mod.rs
     │       │   ├── index.rs        # Remote index.json client + local .upgradenh/ snapshot loader
@@ -96,7 +96,7 @@ flowchart TD
 
 - **Why `upgradenh-core` and `upgradenh-cli` Are Synchronous (No `tokio`):**
   1. **No Dual-Reactor Conflict with GPUI:** `gpui` drives futures on its own OS-integrated executor (`ForegroundExecutor` + `BackgroundExecutor`) rather than `tokio`—calling Tokio-bound crates (`reqwest`, `tokio::fs`) directly inside GPUI tasks panics (`"there is no reactor running"`). Keeping `upgradenh-core` purely synchronous eliminates the need to boot and bridge a second async runtime inside the GUI app.
-  2. **Workload Fit:** ~95% of `upgradenh-core` is filesystem I/O (`std::fs`, `zip`, `reflink-copy`) and CPU parsing/hashing (`winnow`, `sha2`), where OS file ops are blocking anyway (`tokio::fs` merely wraps `spawn_blocking`). Network calls (1–4 sequential `Keep-Alive` HTTP/1.1 requests for `versions.json`, `.bundle.zst`, or `Range` reads) are handled cleanly by synchronous **`ureq`** over `std::io::Read`, avoiding `reqwest::blocking`'s hidden `tokio` + `hyper` stack.
+  2. **Workload Fit:** ~95% of `upgradenh-core` is filesystem I/O (`std::fs`, `zip`, `reflink-copy`) and CPU parsing/hashing (`winnow`, `sha2`), where OS file ops are blocking anyway (`tokio::fs` merely wraps `spawn_blocking`). Network calls (sequential `Keep-Alive` HTTP/1.1 requests for `versions.json`, `.bundle.zst`, or release `.zip` downloads) are handled cleanly by synchronous **`ureq`** over `std::io::Read`, avoiding `reqwest::blocking`'s hidden `tokio` + `hyper` stack.
   3. **Zero Duplicate TLS Stack:** `gpui` only depends on a trait-only `http_client` interface and bundles no TLS crate of its own, so `upgradenh-core`'s `ureq` + `rustls` (`ring` provider + OS native root certs) is the single ~1.5 MB HTTP/TLS stack across both CLI and GUI binaries.
 - **How `upgradenh-gui` Stays Responsive at 120 FPS:**
   - `upgradenh-core` exposes blocking entrypoints taking a `CancelToken` (`Arc<AtomicBool>`) and a lightweight `FnMut(CoreEvent)` progress callback.
@@ -129,7 +129,6 @@ pub struct SettingChange {
     pub user_value: SettingValue,       // From U1
     pub new_default: Option<SettingValue>,  // From L2 (if launched) else Z2
     pub category: SettingClass,         // UserPreference | GameplayTweak | RuntimeNoise | HardwareBound
-    pub confidence: Confidence,         // Exact | High | Heuristic
     pub disposition: MergeDisposition,  // CarryUserValue | KeepNewDefault | Conflict(ResolutionChoice)
 }
 ```
@@ -189,28 +188,25 @@ On Windows release builds, `crates/upgradenh-gui/src/main.rs` sets `#![cfg_attr(
 1. **Source & Target Selection:** Auto-discovers Prism Launcher / MultiMC instance directories on Windows (`%APPDATA%\PrismLauncher\instances`), Linux (`~/.local/share/PrismLauncher/instances` & Flatpak path), and macOS (`~/Library/Application Support/PrismLauncher/instances`). Lists detected GTNH instances with version badges; lets user pick a target GTNH version (auto-downloadable from `versions.json`), a local `.zip`, or an already-created new instance.
 2. **Migration Overview:** Individual **per-world save selection** (displaying `level.dat` world name, Survival/Creative mode, last-played timestamp, and size so creative test or abandoned worlds can be unchecked), checkboxes and size estimates for global/multiplayer JourneyMap data, VisualProspecting, TCNodeTracker, schematics, resourcepacks/shaderpacks, backups policy (`Reflink / Skip / Copy`), user-added mods audit (highlighting incompatibilities like OptiFine vs Angelica), and `instance.cfg` memory/JVM migration.
 3. **Smart Settings Inspector:** Searchable, virtualized 3-column diff table (`Old Default` | `Your Setting` | `New GTNH Default`) grouped by mod/file with filter pills:
-   - *Conflicts (Action Required)*
-   - *Detected User Customizations (Auto-Applied)*
-   - *Uncertain First-Launch Candidates (Review Recommended)*
-   - *Updated GTNH Defaults (Kept from New Version)*
+   - *All Changes*
+   - *Keybindings*
+   - *Keeping Yours (Auto-Applied)*
+   - *Pack Conflicts (Action Required)*
 4. **Execute & Verify:** Progress bar, file counter, atomic rollback button on error, and final summary card ("New instance `GTNH 2.8.0` ready in Prism Launcher").
 
 #### CLI Interface (`upgradenh-cli`)
 ```bash
 # Inspect an instance and print detected user changes + conflicts
-upgradenh plan --from ~/.local/share/PrismLauncher/instances/GTNH-2.7.4 \
-               --to ./GT_New_Horizons_2.8.0_Java_17-25.zip \
-               --export-plan plan.json
+upgradenh-cli plan --from ~/.local/share/PrismLauncher/instances/GTNH-2.7.4 \
+                   --to ./GT_New_Horizons_2.8.0_Java_17-25.zip \
+                   --export-plan plan.json
 
 # Interactive upgrade (prompts on conflicts; optionally exclude test/old saves)
-upgradenh upgrade --from "GTNH-2.7.4" --to-version 2.8.0 --name "GTNH-2.8.0" \
-                  --exclude-save "Creative Test"
+upgradenh-cli upgrade --from "GTNH-2.7.4" --to-version 2.8.0 --name "GTNH-2.8.0" \
+                      --exclude-save "Creative Test"
 
 # Headless / reproducible apply from an edited plan file
-upgradenh apply --plan plan.json
-
-# Record a clean post-first-launch baseline snapshot for an instance
-upgradenh snapshot ~/.local/share/PrismLauncher/instances/GTNH-2.8.0
+upgradenh-cli apply --plan plan.json
 ```
 
 ---
@@ -244,82 +240,60 @@ Suppose mod `FooMod` v1.0 in GTNH $V_1$ has a Java-hardcoded default `B:fastChun
 
 ---
 
-### 4.2 Five Complementary Strategies Investigated
+### 4.2 Required Clean First-Launch Baselines & Layered Resolution
 
-No single source of truth covers every case (offline use, custom/nightly packs, historical instances without local snapshots). `upgradenh-core` combines **five layered strategies**, ordered from highest precision to fallback heuristics:
+Because guessing first-launch defaults without $L_1$ and $L_2$ produces noisy false positives, `upgradenh-core` **requires** clean first-launch baseline bundles (`$Z_v + L_v$`) for both the source version ($V_1$) and the target version ($V_2$) before computing the settings diff. It combines **three complementary layers**:
 
-#### Strategy 1: Semantic 3-Way Diff Against Official Release Archives ($Z_1, U_1, Z_2$) via HTTP Range ZIP Reads
-- **Mechanism:** Identify $V_1$ from `mmc-pack.json`, `instance.cfg`, or config SHA-256 fingerprints matched against `https://downloads.gtnewhorizons.com/versions.json`. To avoid forcing the user to re-download a 450 MB $V_1$ archive just to diff 2 MB of config files, `range_zip.rs` issues an HTTP `Range: bytes=-65536` request to read the ZIP Central Directory at the tail of `Z_1` on `downloads.gtnewhorizons.com`, then fetches *only* byte ranges for `config/`, `serverutilities/`, `instance.cfg`, and `mmc-pack.json` (~1.5 MB total, cached locally in `~/.cache/upgradenh/zips/`).
-- **Coverage:** Resolves **100% of properties explicitly present in $Z_1$** (~85–90% of `config/*.cfg` and `serverutilities.cfg`). If $U_1[k] == Z_1[k]$, the user provably did not change $k$, regardless of comment or formatting churn.
-- **Limitation:** Blind to keys in $L_1 \setminus Z_1$ (first-launch-injected properties and `options.txt`).
+#### Layer 1: Clean First-Launch Baseline Bundles ($Z_v + L_v$)
+1. **Local Baseline Cache (`<OS cache>/UpgradeNH/baselines/<version>/<variant>.bundle.zst`):**
+   Every captured or downloaded baseline bundle is cached per `(gtnh_version, java_variant)` so each version only ever needs to be obtained once across all upgrades.
+2. **Curated GTNH First-Launch Baseline Repository (`upgradenh-baselines`):**
+   GTNH has a small, discrete set of official releases (e.g., `2.5.1`, `2.6.0`, `2.6.1`, `2.7.0`–`2.7.4`, `2.8.x`, `2.9.x`), published in `Java_8` and `Java_17-25` variants. A dedicated companion GitHub repository (**`upgradenh-baselines`**, backed by **Git LFS**) stores pre-captured `$Z_v + L_v$` baseline bundles generated by running `upgradenh-cli baseline capture` under headless `Xvfb` + Mesa software OpenGL (detailed in [Section 4.5](#45-separate-baseline-repository-upgradenh-baselines--automated-sync-pipeline)).
+3. **Guided Local Prism Baseline Capture (Fallback when not yet cached/published):**
+   If a required `(version, variant)` baseline is not yet in the local cache (or `upgradenh-baselines`), `upgradenh` guides the user through a one-time clean capture: it creates a temporary clean Prism Launcher instance for that version, asks the user to launch it to the Main Menu and quit (detecting completion via `options.txt`, `logs/latest.log` `Stopping!`, or FML load completion), snapshots `$Z_v + L_v$` into the local baseline cache, and optionally removes the temporary instance.
 
-#### Strategy 2: Post-First-Launch Baseline Snapshots ($L_1$ and $L_2$)
-This directly eliminates the $L_1 \setminus Z_1$ blind spot through three tiers:
-1. **Local Provenance Snapshot (`.upgradenh/baseline.json`) — Exact ($100\%$ precision):**
-   Whenever `upgradenh` creates an instance (or the user runs `upgradenh snapshot`), it records normalized hashes/ASTs of all settings files right after clean first launch ($L$). On every subsequent upgrade ($V_2 \to V_3$), $L_2$ is already stored locally inside the source instance—capturing even machine-specific defaults!
-2. **Curated GTNH First-Launch Baseline Repository (`upgradenh-baselines`) — Near-Exact for Historical Versions:**
-   GTNH has a small, discrete set of official releases (e.g., `2.5.1`, `2.6.0`, `2.6.1`, `2.7.0`–`2.7.4`, `2.8.x`), published in `Java_8` and `Java_17-25` variants. A dedicated companion GitHub repository (**`upgradenh-baselines`**, backed by **Git LFS**) stores pre-captured `$Z_v + L_v$` baseline bundles generated by running `upgradenh baseline capture` under headless `Xvfb` + Mesa software OpenGL (detailed in [Section 4.5](#45-separate-baseline-repository-upgradenh-baselines--automated-sync-pipeline)). With $L_1$ known, $U_1[k] == L_1[k]$ immediately proves the setting was merely written on $V_1$'s first launch and **not** changed by the user!
-3. **Observing $L_2$ Directly via the GTNH Guide's First-Launch Step:**
-   Remember that Step 1 of the official GTNH Migration Guide *already instructs players* to install and launch the new instance once before migrating files!
-   - If the user points `upgradenh` at a $V_2$ instance that has been launched once, `upgradenh` inspects **both** $Z_2$ (cached or from Prism's download cache / remote range-read) and $L_2$ (on disk).
-   - If the user points `upgradenh` at a raw $V_2$ `.zip`, `upgradenh` creates the new Prism instance first and offers a **"Launch Once to Capture Clean Defaults (Recommended)"** button (or runs without $L_2$ using the precomputed $L_2$ index + $Z_2$).
-
-#### Strategy 3: Exploiting GTNH's `Default-Configs` Metadata (`defaultoptions.txt`, `defaultkeys.txt`, `localconfig.cfg`)
-GTNH already ships an internal default-seeding mechanism (`GTNewHorizons/Default-Configs`):
-- Even though $Z_1$ lacks `options.txt`, $Z_1$ ships `config/defaultoptions.txt`, `config/defaultoptionsof.txt`, and `config/defaultkeys.txt`.
-- `upgradenh` synthesizes the effective baseline `B1["options.txt"]` by layering right-hand overrides onto a base map:
+#### Layer 2: Exploiting GTNH's `Default-Configs` Metadata (`defaultoptions.txt`, `defaultkeys.txt`, `localconfig.cfg`)
+Minecraft 1.7.10 does not write `options.txt` if a clean instance is quit directly from the Main Menu without opening Options, and GTNH ships its default player options through `GTNewHorizons/Default-Configs` (`config/defaultoptions.txt`, `config/defaultoptionsof.txt`, `config/defaultkeys.txt`).
+- `upgradenh` synthesizes the effective baseline `B["options.txt"]` by layering right-hand overrides onto built-in Minecraft 1.7.10 + GTNH defaults:
   ```rust
   vanilla_1_7_10_defaults()
-      .with_overrides(Z1["config/defaultoptions.txt"])
-      .with_overrides(Z1["config/defaultkeys.txt"])
+      .with_overrides(Z["config/defaultoptions.txt"])
+      .with_overrides(Z["config/defaultkeys.txt"])
   ```
 - **Keybind Smart Merge:**
-  - If `key_foo` in $U_1$'s `options.txt` equals $Z_1$'s `defaultkeys.txt` (or $L_1$), the user never rebound `key_foo` $\implies$ adopt $Z_2$'s `defaultkeys.txt` (inheriting GTNH's newly resolved keybind mappings).
-  - If `key_foo` in $U_1$ differs from $Z_1$'s `defaultkeys.txt`, the user intentionally rebound it $\implies$ preserve $U_1$'s keycode, **check for newly introduced key collisions** against new keys added in $Z_2$, and synchronize `localconfig.cfg` / `config/modpack-update` so `Default-Configs` does not revert the merged `options.txt` on next launch.
+  - Both Java 8 (LWJGL 2) and Java 17+ (`lwjgl3ify`) persist LWJGL 2 keycodes (with optional `:SHIFT`/`:CONTROL`/`:ALT` modifier suffixes) in `options.txt`, so keybind values are preserved verbatim.
+  - If `key_foo` in $U_1$'s `options.txt` equals $B_1$'s synthesized default (or $L_1$), the user never rebound `key_foo` $\implies$ adopt $B_2$'s default.
+  - If `key_foo` in $U_1$ differs from $B_1$, the user intentionally rebound it $\implies$ preserve $U_1$'s keycode and remove `config/modpack-update` so `Default-Configs` does not overwrite the merged `options.txt` on first launch.
 
-#### Strategy 4: The "Unchanged-Mod Invariant" & Static JAR Analysis
-What if $L_1$ is unavailable (e.g., the user is upgrading from an unindexed nightly or self-modified $V_1$ build) and a key $k \notin Z_1$ appears in $U_1$?
-- **The Unchanged-Mod Invariant (Zero-Cost Exact Proof):**
-  Compare the SHA-256 (or Maven version metadata in `mcmod.info` / `META-INF`) of the owning mod JAR in $U_1/\texttt{mods/}$ against $Z_2/\texttt{mods/}$:
-  - If `SomeMod.jar` is **byte-identical** between $V_1$ and $V_2$, and `Z_1[somemod.cfg] == Z_2[somemod.cfg]`, then the mod's first-launch output is invariant: $L_1[k] \equiv L_2[k]$!
-  - Therefore, comparing $U_1[k]$ against $L_2[k]$ is mathematically equivalent to comparing $U_1[k]$ against $L_1[k]$—giving **exact user-change detection without needing $L_1$** for every mod that wasn't updated between $V_1$ and $V_2$!
-- **Why We Reject General JVM Bytecode Symbolic Execution (and Where Lightweight Constant Scanning Helps):**
-  We investigated scanning mod `.class` constant pools for `Configuration.get(category, key, defaultValue)` calls to reconstruct $L_1$ statically. While feasible for simple `@Config` annotations and literal constants, 1.7.10 mods frequently compute category names dynamically, wrap `Configuration` in helper abstractions (GregTech's `GT_Config`, EnderCore, DragonAPI), or compute defaults from `Runtime.availableProcessors()`. Thus, **CI-captured $L_v$ snapshots + the Unchanged-Mod Invariant** yield far higher accuracy with dramatically lower complexity than JVM bytecode interpretation.
-
-#### Strategy 5: Domain Classification & Runtime-Noise Filtering (`gtnh_rules.toml`)
-Even when $U_1[k] \neq L_1[k]$, **not every changed value is a user preference**. Mods mutate state properties during normal gameplay. `classifier.rs` applies declarative rules from `gtnh_rules.toml` to classify every `(file, category, key)` into one of four classes:
+#### Layer 3: Domain Classification & Runtime-Noise Filtering (`gtnh_rules.toml`)
+Even with exact $L_1$ and $L_2$ baselines, **not every changed value is a user preference**. Mods mutate state properties during normal gameplay. `RulesEngine` applies declarative rules from `rules/gtnh_rules.toml` to classify every `(file, category, key)` into one of four classes:
 
 | Class | Examples | Merge Behavior |
 | :--- | :--- | :--- |
-| **`RuntimeNoise`** *(Never migrate)* | `*version*`, `configVersion`, `lastServer`, `overrideWidth`, `overrideHeight`, `seenChangelog`, cache hashes, world-gen internal counters | Always discard $U_1[k]$; keep $L_2/Z_2$. Hidden from default diff view. |
-| **`HardwareBound`** *(Conditional)* | `angelica` / chunk-builder thread counts matching `num_cpus`, OpenGL vendor strings | Keep $L_2$ auto-detected value unless user pinned a non-default override. |
-| **`UserPreference`** *(High-trust migrate)* | `options.txt` (keybinds, audio, FOV, GUI scale, render distance), `journeymap/config/*`, `saves/NEI/client.cfg`, `serverutilities.cfg` (`chunk_loading`, `chunk_claiming`, `backups`) | Auto-select `CarryUserValue` when $U_1 \neq B_1$ and no $V_2$ conflict. |
-| **`GameplayTweak`** *(Visible migrate)* | `config/GregTech/*.cfg` (e.g., pollution), `Thaumcraft.cfg` (`wuss` mode), `bloodmoon.cfg`, `InfernalMobs.cfg`, `SpiceOfLife.cfg` | Highlighted prominently in review step; carried over if $Z_2 == Z_1$, flagged as `Conflict` if GTNH changed $Z_2 \neq Z_1$. |
+| **`RuntimeNoise`** *(Never migrate)* | `*version*`, `configVersion`, `lastServer`, `overrideWidth`, `overrideHeight`, `seenChangelog`, cache hashes, `DefaultQuests/**`, `vendingmachine/**` | Always discard $U_1[k]$; keep $L_2/Z_2$. Hidden from diff view. |
+| **`HardwareBound`** *(Conditional)* | `angelica` / chunk-builder thread counts matching `num_cpus`, OpenGL vendor strings | Keep $L_2$ auto-detected value unless user overrides in review. |
+| **`UserPreference`** *(High-trust migrate)* | `options.txt` (keybinds, audio, FOV, GUI scale, render distance), `journeymap/config/*`, `saves/NEI/client.cfg`, `serverutilities.cfg` (`chunk_loading`, `chunk_claiming`, `backups`) | Auto-select `CarryUserValue` when $U_1 \neq B_1$ (and defaults to `CarryUser` on conflicts). |
+| **`GameplayTweak`** *(Visible migrate)* | `config/GregTech/*.cfg` (e.g., pollution), `Thaumcraft.cfg` (`wuss` mode), `bloodmoon.cfg`, `InfernalMobs.cfg`, `SpiceOfLife.cfg` | Highlighted prominently in review step; carried over if $B_2 == B_1$, flagged as `Conflict` if GTNH changed $B_2 \neq B_1$. |
 
 ---
 
-### 4.3 Unified 4-Way Merge Truth Table
+### 4.3 Exact 3-Way Merge Truth Table
 
 For each setting key $k$, define the effective old baseline $B_1[k]$ and effective new baseline $B_2[k]$ by resolution priority (first source containing $k$ wins):
 
-- **`B1[k]`:** `L1[k]` (post-first-launch snapshot, if available) $\to$ `Z1[k]` (shipped `.zip` config) $\to$ `DefaultConfigs1[k]` (synthesized `options.txt` baseline).
-- **`B2[k]`:** `L2[k]` (target post-first-launch snapshot, if available) $\to$ `Z2[k]` $\to$ `DefaultConfigs2[k]`.
+- **`B1[k]`:** `L1[k]` (post-first-launch snapshot) $\to$ `Z1[k]` (shipped `.zip` config) $\to$ `DefaultConfigs1[k]` (synthesized `options.txt` baseline).
+- **`B2[k]`:** `L2[k]` (target post-first-launch snapshot) $\to$ `Z2[k]` $\to$ `DefaultConfigs2[k]`.
 
-After filtering out `RuntimeNoise`:
+After filtering out `RuntimeNoise` (and ignoring keys absent from $B_1$):
 
-| Case | $B_1$ (Old Base) | $U_1$ (User Old) | $B_2$ (New Base) | Condition | Interpretation | Action & Confidence |
+| Case | $B_1$ (Old Base) | $U_1$ (User Old) | $B_2$ (New Base) | Condition | Interpretation | Action |
 | :---: | :---: | :---: | :---: | :--- | :--- | :--- |
-| **1** | $a$ | $a$ | $a$ | $U_1 = B_1 = B_2$ | Untouched, unchanged | **Keep $B_2$ ($a$)** — *Exact* |
-| **2** | $a$ | $a$ | $b$ | $U_1 = B_1 \neq B_2$ | Untouched by user; GTNH updated default in $V_2$ | **Keep $B_2$ ($b$)** — *Exact* |
-| **3** | $a$ | $u$ | $a$ | $U_1 \neq B_1, B_1 = B_2$ | User customized; GTNH default unchanged | **Carry $U_1$ ($u$)** — *Exact* |
-| **4** | $a$ | $u$ | $u$ | $U_1 \neq B_1, U_1 = B_2$ | User's tweak is now the official GTNH $V_2$ default | **Keep $B_2$ ($u$)** — *Exact* |
-| **5** | $a$ | $u$ | $b$ | $U_1 \neq B_1 \neq B_2 \neq U_1$ | **True Conflict:** User customized, *and* GTNH changed default | **Prompt Conflict ($a \to u$ vs $b$)** — *Exact* |
-| **6** | $a$ | $u$ | $\varnothing$ | Key removed in $V_2$ | Mod or config key deprecated/removed in $V_2$ | **Drop key** (log info if `GameplayTweak`) |
-| **7** | $\varnothing^*$ | $u$ | $u$ | $L_1$ unknown, $U_1 = L_2$ | Almost certainly a first-launch default unchanged in $V_2$ | **Keep $B_2$ ($u$)** — *High* |
-| **8** | $\varnothing^*$ | $u$ | $b$ | $L_1$ unknown, same mod JAR hash | Unchanged-Mod Invariant proves $L_1 = L_2 = b \neq u$ | **Carry $U_1$ ($u$)** — *Exact* |
-| **9** | $\varnothing^*$ | $u$ | $b$ | $L_1$ unknown, mod JAR updated | **Ambiguous First-Launch Candidate:** either user set $u$, or mod changed hardcoded default $u \to b$ | **Flag for Review** (default `Carry` for `UserPreference`, `KeepNew` for `GameplayTweak`) — *Heuristic* |
-
-*\*Note: Cases 7–9 only occur when neither a local `.upgradenh/baseline.json` nor a precomputed $L_1$ baseline index entry exists for $V_1$. When $L_1$ is available, $B_1$ is populated for all first-launch keys and Cases 7–9 collapse cleanly into Cases 1–5!*
+| **1** | $a$ | $a$ | $a$ | $U_1 = B_1 = B_2$ | Untouched, unchanged | **Keep $B_2$ ($a$)** |
+| **2** | $a$ | $a$ | $b$ | $U_1 = B_1 \neq B_2$ | Untouched by user; GTNH updated default in $V_2$ | **Keep $B_2$ ($b$)** |
+| **3** | $a$ | $u$ | $a$ | $U_1 \neq B_1, B_1 = B_2$ | User customized; GTNH default unchanged | **Carry $U_1$ ($u$)** |
+| **4** | $a$ | $u$ | $u$ | $U_1 \neq B_1, U_1 = B_2$ | User's tweak is now the official GTNH $V_2$ default | **Keep $B_2$ ($u$)** |
+| **5** | $a$ | $u$ | $b$ | $U_1 \neq B_1 \neq B_2 \neq U_1$ | **True Conflict:** User customized, *and* GTNH changed default | **Prompt Conflict ($a \to u$ vs $b$)** |
+| **6** | $a$ | $u$ | $\varnothing$ | Key removed in $V_2$ | Mod or config key deprecated/removed in $V_2$ | **Drop key** (except `options.txt` keybinds) |
 
 ---
 
@@ -392,7 +366,7 @@ upgradenh-baselines/
 - **Why Variant-Specific Bundles (`java8` vs `java17-25`)?** Java 8 and Java 17–25 distributions of the *same* GTNH version differ in coremods (`lwjgl3ify`), initial JVM patches, and `options.txt` keycode encodings (LWJGL 2 vs GLFW/LWJGL 3). Capturing each variant independently guarantees zero false-positive keybind diffs.
 - **What Lives Inside `<variant>.bundle.zst` (~300–600 KB zstd-compressed):**
   1. `metadata.json`: GTNH version, Java variant, upstream `.zip` URL & SHA-256, `upgradenh` version, `schema_version`, capture timestamp.
-  2. `shipped/` ($Z_v$): Raw and normalized AST snapshots of all shipped config files + `mods_sha256.json` (enabling the **Unchanged-Mod Invariant** and eliminating HTTP Range requests against `downloads.gtnewhorizons.com` whenever a version is indexed!).
+  2. `shipped/` ($Z_v$): Raw and normalized snapshots of all shipped config files + `mods_sha256.json` (used for custom-mod detection `$U_1/\texttt{mods} \setminus Z_1/\texttt{mods}$`).
   3. `first_launch/` ($L_v$): Normalized post-first-launch config files (`config/**`, `options.txt`, `localconfig.cfg`, `serverutilities/**`, `journeymap/config/**`, `saves/NEI/**`).
 - **Git LFS Bandwidth Quota Protection:** GitHub enforces strict monthly bandwidth quotas on public Git LFS downloads (`media.githubusercontent.com`). While `.bundle.zst` files are committed to **Git LFS** (keeping the repo history clean, clonable in milliseconds with `GIT_LFS_SKIP_SMUDGE=1`, and auditable), the `publish` job also attaches each `.bundle.zst` to a rolling **GitHub Release** (`baselines-cdn`) in `upgradenh-baselines`. `index.json` records both the `lfs_oid` (`sha256`) and the GitHub Release asset `download_url` (which carries unlimited free CDN bandwidth), with automatic client fallback to raw LFS if needed.
 
@@ -478,9 +452,9 @@ Beyond `config/`, `upgradenh` codifies every item from the GTNH Migration Guide 
 2. **Copy-on-Write (Reflink) Acceleration:**
    - Using `reflink-copy::reflink_or_copy`, multi-gigabyte directories (`saves/`, `journeymap/data/`, `visualprospecting/`, optional `backups/`) use filesystem-level CoW clones (`FICLONE` on Linux Btrfs/XFS, `clonefile` on macOS APFS, ReFS on Windows) whenever source and target sit on the same volume.
    - A 25 GB GTNH world migrates in **under 1 second** with **zero duplicate disk consumption**, while remaining completely isolated from the old instance when Minecraft writes to region files.
-3. **Post-Upgrade Provenance & Future-Proofing:**
-   - Writes `.upgradenh/receipt.json` (audit log of the `UpgradePlan` and applied resolutions) and `.upgradenh/baseline.json` (the $B_2$ baseline snapshot) inside the new instance.
-   - When the user eventually upgrades from $V_2 \to V_3$, `upgradenh` detects `.upgradenh/baseline.json` immediately and achieves **100% exact zero-heuristic diffing** across every config file in the pack.
+3. **Post-Upgrade Provenance:**
+   - Writes `.upgradenh/receipt.json` (audit log of the `UpgradePlan` and applied resolutions) inside the new instance.
+   - Because clean baselines are cached globally per `(gtnh_version, java_variant)`, future upgrades from $V_2 \to V_3$ reuse the cached $V_2$ baseline automatically.
 4. **Verification Checks:**
    - Confirms `mmc-pack.json` component integrity, validates that all patched `.cfg` / `.json` files re-parse cleanly without syntax errors, and checks that Java 17–25 instances do not contain Java 8-only JVM flags or conflicting legacy coremods.
 
@@ -544,9 +518,9 @@ Supporting **Windows (`x86_64` / `aarch64`)**, **macOS (Apple Silicon `aarch64` 
    - Initialize Cargo workspace (`upgradenh-core`, `upgradenh-cli`, `upgradenh-gui`) with GitHub Actions CI compiling & running tests across **Ubuntu, Windows, and macOS** from day one.
    - Implement `CRLF`/`LF`-preserving lossless `forge_cfg`, `options_txt` (including LWJGL2 $\to$ LWJGL3 keycode mapping), `ini_props`, and `json_cfg` parsers with round-trip property tests against real GTNH 2.6 / 2.7 / 2.8 config suites.
 2. **Phase 2 — Baseline Resolution & Merge Engine (`upgradenh-core`):**
-   - Implement Windows/macOS/Linux (including Flatpak & custom `InstanceDir`) Prism/MultiMC discovery, `minecraft/` vs `.minecraft/` resolution, case-insensitive path matching, `versions.json` + `ureq` (`rustls`/`ring`) HTTP Range ZIP extractor, `Default-Configs` synthesizer, Unchanged-Mod Invariant check, and 4-way merge solver producing `UpgradePlan`.
+   - Implement Windows/macOS/Linux (including Flatpak & custom `InstanceDir`) Prism/MultiMC discovery, `minecraft/` vs `.minecraft/` resolution, case-insensitive path matching, `versions.json` catalog lookup, required clean baseline caching + guided Prism capture flow, `Default-Configs` synthesizer, and exact 3-way merge solver producing `UpgradePlan`.
 3. **Phase 3 — Transactional Executor & CLI (`upgradenh-core` + `upgradenh-cli`):**
-   - Build same-volume staging executor with `reflink-copy` (APFS / Btrfs / XFS / ReFS + NTFS/ext4 fallback), Win32 lock & long-path guards, cross-OS `JavaPath` & Java 8 $\to$ 17–25 `instance.cfg` sanitizer, `.upgradenh/baseline.json` snapshot recorder, and `clap` CLI.
+   - Build same-volume staging executor with `reflink-copy` (APFS / Btrfs / XFS / ReFS + NTFS/ext4 fallback), Win32 lock & long-path guards, cross-OS `JavaPath` & Java 8 $\to$ 17–25 `instance.cfg` sanitizer, `.upgradenh/receipt.json` recorder, and `clap` CLI.
 4. **Phase 4 — Cross-Platform GPUI Desktop App (`upgradenh-gui`):**
    - Build the 4-step `gpui` + `gpui-component` wizard and virtualized 3-way Settings Diff Inspector table; configure Windows DirectX GUI subsystem/manifest, macOS Metal `.app` bundle packaging, and Linux Vulkan + X11/Wayland builds.
 5. **Phase 5 — `upgradenh baseline` Pipeline & Companion `upgradenh-baselines` Git LFS Repo:**

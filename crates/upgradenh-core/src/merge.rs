@@ -1,14 +1,15 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use regex::RegexSet;
+use serde::Deserialize;
+
 use crate::baseline::BaselineBundle;
-use crate::parsers::options_txt::resolve_options_default;
-use crate::parsers::{detect_config_format, parse_settings_map};
+use crate::parsers::{self, options_txt};
 use crate::plan::{
-    BaselineOrigin, Confidence, FileSettingPlan, JavaVariant, MergeDisposition, ResolutionChoice,
+    BaselineOrigin, FileSettingPlan, JavaVariant, MergeDisposition, ResolutionChoice,
     SettingChange, SettingClass, SettingValue,
 };
 use crate::release::StateSnapshot;
-use regex::RegexSet;
-use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
 
 const EMBEDDED_RULES_TOML: &str = include_str!("../../../rules/gtnh_rules.toml");
 
@@ -150,40 +151,20 @@ fn glob_to_case_insensitive_regex(glob: &str) -> String {
 pub struct MergeInputs<'a> {
     pub rules: &'a RulesEngine,
     pub old_bundle: &'a BaselineBundle,
-    pub old_local_snapshot: Option<&'a StateSnapshot>,
     pub user_old: &'a StateSnapshot,
     pub new_bundle: &'a BaselineBundle,
     pub source_variant: JavaVariant,
     pub target_variant: JavaVariant,
 }
 
-/// Executes the 4-way semantic merge across all config files present in `$U_1$` and `$B_2$`,
-/// implementing the 9-case Truth Table from DESIGN.md Section 4.3.
-pub fn compute_smart_settings_plan(inputs: &MergeInputs<'_>) -> (Vec<FileSettingPlan>, usize) {
+/// Compute the exact 3-way semantic settings diff across all config files in `U_1` and `B_2`.
+///
+/// Uses required clean first-launch baselines `B_1` (`L_1` / `Z_1` / `Default-Configs`) and `B_2`.
+pub fn compute_smart_settings_plan(inputs: &MergeInputs<'_>) -> Vec<FileSettingPlan> {
     let _ = (inputs.source_variant, inputs.target_variant);
 
-    // Identify mod JARs whose SHA-256 hash is identical between User Old (or Z1) and Target (Z2)
-    let source_mods = if !inputs.user_old.mod_hashes.is_empty() {
-        &inputs.user_old.mod_hashes
-    } else {
-        &inputs.old_bundle.shipped.mod_hashes
-    };
-    let unchanged_mod_stems: BTreeSet<String> = source_mods
-        .values()
-        .filter_map(|sha| {
-            inputs
-                .new_bundle
-                .shipped
-                .mod_hashes
-                .iter()
-                .find(|(_, new_sha)| *new_sha == sha)
-                .map(|(fname, _)| normalize_mod_stem(fname))
-        })
-        .collect();
-    let unchanged_mod_count = unchanged_mod_stems.len();
-
-    let default_opts_old = inputs.old_bundle.synthesized_default_options();
-    let default_opts_new = inputs.new_bundle.synthesized_default_options();
+    let default_opts_old = inputs.old_bundle.synthesize_default_options();
+    let default_opts_new = inputs.new_bundle.synthesize_default_options();
 
     let mut all_lower_paths: BTreeSet<String> = inputs.user_old.configs.keys().cloned().collect();
     for k in inputs.new_bundle.first_launch.configs.keys() {
@@ -207,15 +188,15 @@ pub fn compute_smart_settings_plan(inputs: &MergeInputs<'_>) -> (Vec<FileSetting
             .cloned()
             .unwrap_or_else(|| lower_path.clone());
 
-        let Some(format) = detect_config_format(&canonical_rel) else {
+        let Some(format) = parsers::detect_config_format(&canonical_rel) else {
             continue;
         };
 
-        let Some(user_raw) = inputs.user_old.get_config(&lower_path) else {
+        let Some(user_raw) = inputs.user_old.config(&lower_path) else {
             // File only exists in V2 -> keep V2's new file untouched
             continue;
         };
-        let Some(user_map) = parse_settings_map(format, user_raw) else {
+        let Some(user_map) = parsers::parse_settings_map(format, user_raw) else {
             continue;
         };
 
@@ -223,38 +204,31 @@ pub fn compute_smart_settings_plan(inputs: &MergeInputs<'_>) -> (Vec<FileSetting
         let l2_map = inputs
             .new_bundle
             .first_launch
-            .get_config(&lower_path)
-            .and_then(|s| parse_settings_map(format, s));
+            .config(&lower_path)
+            .and_then(|s| parsers::parse_settings_map(format, s));
         let z2_map = inputs
             .new_bundle
             .shipped
-            .get_config(&lower_path)
-            .and_then(|s| parse_settings_map(format, s));
+            .config(&lower_path)
+            .and_then(|s| parsers::parse_settings_map(format, s));
 
-        // Effective B1 (Old Baseline): LocalSnapshot -> L1 -> Z1 -> DefaultConfigs1
-        let local_b1_map = inputs
-            .old_local_snapshot
-            .and_then(|s| s.get_config(&lower_path))
-            .and_then(|s| parse_settings_map(format, s));
+        // Effective B1 (Old Baseline): L1 -> Z1 -> DefaultConfigs1
         let l1_map = inputs
             .old_bundle
             .first_launch
-            .get_config(&lower_path)
-            .and_then(|s| parse_settings_map(format, s));
+            .config(&lower_path)
+            .and_then(|s| parsers::parse_settings_map(format, s));
         let z1_map = inputs
             .old_bundle
             .shipped
-            .get_config(&lower_path)
-            .and_then(|s| parse_settings_map(format, s));
+            .config(&lower_path)
+            .and_then(|s| parsers::parse_settings_map(format, s));
 
         let is_options_txt = lower_path == "options.txt";
         if l2_map.is_none() && z2_map.is_none() && !is_options_txt {
-            // Config file deprecated/removed in V2 (or first-boot file with no V2 reference)
+            // Config file deprecated/removed in V2
             continue;
         }
-
-        let mod_unchanged_for_file =
-            file_belongs_to_unchanged_mod(&lower_path, &unchanged_mod_stems) && z1_map == z2_map;
 
         let mut file_changes = Vec::new();
 
@@ -264,10 +238,9 @@ pub fn compute_smart_settings_plan(inputs: &MergeInputs<'_>) -> (Vec<FileSetting
                 continue;
             }
 
-            // Priority chain for B1[k]: LocalSnapshot -> L1 -> Z1 -> DefaultConfigs1 (including key_* defaults)
-            let (b1_val, b1_origin) = resolve_old_key(
+            // Priority chain for B1[k]: L1 -> Z1 -> DefaultConfigs1 (including key_* defaults)
+            let Some((old_def, b1_origin)) = resolve_old_key(
                 &key,
-                local_b1_map.as_ref(),
                 l1_map.as_ref(),
                 z1_map.as_ref(),
                 if is_options_txt {
@@ -275,7 +248,10 @@ pub fn compute_smart_settings_plan(inputs: &MergeInputs<'_>) -> (Vec<FileSetting
                 } else {
                     None
                 },
-            );
+            ) else {
+                // Key was not present in V1's clean first-launch baseline -> skip
+                continue;
+            };
 
             // Priority chain for B2[k]: L2 -> Z2 -> DefaultConfigs2 (including key_* defaults)
             let b2_val = l2_map
@@ -284,7 +260,7 @@ pub fn compute_smart_settings_plan(inputs: &MergeInputs<'_>) -> (Vec<FileSetting
                 .or_else(|| z2_map.as_ref().and_then(|m| m.get(&key).cloned()))
                 .or_else(|| {
                     if is_options_txt {
-                        resolve_options_default(&default_opts_new, &key)
+                        options_txt::resolve_options_default(&default_opts_new, &key)
                     } else {
                         None
                     }
@@ -292,118 +268,64 @@ pub fn compute_smart_settings_plan(inputs: &MergeInputs<'_>) -> (Vec<FileSetting
 
             let effective_u = u_val.clone();
 
-            if let Some(ref old_def) = b1_val {
-                if values_semantically_equal(&u_val, old_def) {
-                    // Cases 1 & 2: User did NOT change this setting from V1 baseline -> keep V2 default!
+            if values_semantically_equal(&u_val, &old_def) {
+                // Cases 1 & 2: User did NOT change this setting from V1 baseline -> keep V2 default!
+                continue;
+            }
+
+            // User DID customize `key` away from B1!
+            let Some(ref new_def) = b2_val else {
+                // Case 6: Key removed in V2 (unless options.txt where unlaunched Z2 doesn't list all keys yet)
+                if !is_options_txt {
                     continue;
                 }
-
-                // User DID customize `key` away from B1!
-                let Some(ref new_def) = b2_val else {
-                    // Case 6: Key removed in V2 (unless options.txt where unlaunched Z2 doesn't list all keys yet)
-                    if !is_options_txt {
-                        continue;
-                    }
-                    file_changes.push(SettingChange {
-                        key,
-                        old_baseline: b1_val,
-                        old_origin: b1_origin,
-                        user_value: u_val,
-                        effective_user_value: effective_u,
-                        new_default: None,
-                        category,
-                        confidence: Confidence::Exact,
-                        disposition: MergeDisposition::CarryUserValue,
-                        note: None,
-                    });
-                    continue;
-                };
-
-                if values_semantically_equal(&effective_u, new_def) {
-                    // Case 4: User's tweak is already the new V2 default
-                    continue;
-                }
-
-                let disposition = if values_semantically_equal(old_def, new_def) {
-                    // Case 3: User customized, GTNH default unchanged -> Carry User Value!
-                    if category == SettingClass::HardwareBound {
-                        MergeDisposition::KeepNewDefault
-                    } else {
-                        MergeDisposition::CarryUserValue
-                    }
-                } else {
-                    // Case 5: True Conflict (both user and GTNH changed this setting!)
-                    let default_choice = if category == SettingClass::UserPreference {
-                        ResolutionChoice::CarryUser
-                    } else {
-                        ResolutionChoice::KeepNew
-                    };
-                    MergeDisposition::Conflict(default_choice)
-                };
-
                 file_changes.push(SettingChange {
                     key,
-                    old_baseline: b1_val,
+                    old_baseline: Some(old_def),
                     old_origin: b1_origin,
                     user_value: u_val,
                     effective_user_value: effective_u,
-                    new_default: b2_val,
+                    new_default: None,
                     category,
-                    confidence: Confidence::Exact,
-                    disposition,
+                    disposition: MergeDisposition::CarryUserValue,
                     note: None,
                 });
-            } else {
-                // B1[k] is unknown (neither LocalSnapshot nor L1 index available, and key wasn't in Z1)
-                let Some(ref new_def) = b2_val else {
-                    continue;
-                };
-                if values_semantically_equal(&effective_u, new_def) {
-                    // Case 7: Matches V2 baseline -> untouched default
-                    continue;
-                }
+                continue;
+            };
 
-                if mod_unchanged_for_file {
-                    // Case 8: Unchanged-Mod Invariant proves L1[k] == L2[k] == new_def != u_val!
-                    file_changes.push(SettingChange {
-                        key,
-                        old_baseline: Some(new_def.clone()),
-                        old_origin: BaselineOrigin::UnchangedModInvariant,
-                        user_value: u_val,
-                        effective_user_value: effective_u,
-                        new_default: b2_val,
-                        category,
-                        confidence: Confidence::Exact,
-                        disposition: MergeDisposition::CarryUserValue,
-                        note: Some(
-                            "Proven via Unchanged-Mod JAR Invariant (mod JAR identical in V1 & V2)"
-                                .to_string(),
-                        ),
-                    });
-                } else {
-                    // Case 9: Ambiguous First-Launch Candidate
-                    let default_choice = if category == SettingClass::UserPreference {
-                        ResolutionChoice::CarryUser
-                    } else {
-                        ResolutionChoice::KeepNew
-                    };
-                    file_changes.push(SettingChange {
-                        key,
-                        old_baseline: None,
-                        old_origin: BaselineOrigin::Unknown,
-                        user_value: u_val,
-                        effective_user_value: effective_u,
-                        new_default: b2_val,
-                        category,
-                        confidence: Confidence::Heuristic,
-                        disposition: MergeDisposition::UncertainFirstLaunch(default_choice),
-                        note: Some(
-                            "Key generated on first boot (not in shipped .zip); verify whether you customized it"
-                                .to_string(),
-                        ),
-                    });
-                }
+            if values_semantically_equal(&effective_u, new_def) {
+                // Case 4: User's tweak is already the new V2 default
+                continue;
             }
+
+            let disposition = if values_semantically_equal(&old_def, new_def) {
+                // Case 3: User customized, GTNH default unchanged -> Carry User Value!
+                if category == SettingClass::HardwareBound {
+                    MergeDisposition::KeepNewDefault
+                } else {
+                    MergeDisposition::CarryUserValue
+                }
+            } else {
+                // Case 5: True Conflict (both user and GTNH changed this setting!)
+                let default_choice = if category == SettingClass::UserPreference {
+                    ResolutionChoice::CarryUser
+                } else {
+                    ResolutionChoice::KeepNew
+                };
+                MergeDisposition::Conflict(default_choice)
+            };
+
+            file_changes.push(SettingChange {
+                key,
+                old_baseline: Some(old_def),
+                old_origin: b1_origin,
+                user_value: u_val,
+                effective_user_value: effective_u,
+                new_default: b2_val,
+                category,
+                disposition,
+                note: None,
+            });
         }
 
         if !file_changes.is_empty() {
@@ -422,7 +344,7 @@ pub fn compute_smart_settings_plan(inputs: &MergeInputs<'_>) -> (Vec<FileSetting
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
 
-    (plans, unchanged_mod_count)
+    plans
 }
 
 fn file_priority_rank(rel_path: &str, rules: &RulesEngine) -> u8 {
@@ -453,49 +375,22 @@ fn values_semantically_equal(a: &SettingValue, b: &SettingValue) -> bool {
 
 fn resolve_old_key(
     key: &str,
-    local_b1: Option<&BTreeMap<String, SettingValue>>,
     l1: Option<&BTreeMap<String, SettingValue>>,
     z1: Option<&BTreeMap<String, SettingValue>>,
     default_configs1: Option<&BTreeMap<String, SettingValue>>,
-) -> (Option<SettingValue>, BaselineOrigin) {
-    if let Some(v) = local_b1.and_then(|m| m.get(key)) {
-        return (Some(v.clone()), BaselineOrigin::LocalSnapshot);
-    }
+) -> Option<(SettingValue, BaselineOrigin)> {
     if let Some(v) = l1.and_then(|m| m.get(key)) {
-        return (Some(v.clone()), BaselineOrigin::FirstLaunchIndex);
+        return Some((v.clone(), BaselineOrigin::FirstLaunchIndex));
     }
     if let Some(v) = z1.and_then(|m| m.get(key)) {
-        return (Some(v.clone()), BaselineOrigin::ShippedArchive);
+        return Some((v.clone(), BaselineOrigin::ShippedArchive));
     }
     if let Some(defaults) = default_configs1
-        && let Some(v) = resolve_options_default(defaults, key)
+        && let Some(v) = options_txt::resolve_options_default(defaults, key)
     {
-        return (Some(v), BaselineOrigin::DefaultConfigsMod);
+        return Some((v, BaselineOrigin::DefaultConfigsMod));
     }
-    (None, BaselineOrigin::Unknown)
-}
-
-fn normalize_mod_stem(jar_filename: &str) -> String {
-    let lower = jar_filename.to_ascii_lowercase();
-    let no_ext = lower.strip_suffix(".jar").unwrap_or(&lower);
-    no_ext
-        .split(['-', '_'])
-        .next()
-        .unwrap_or(no_ext)
-        .replace(|c: char| !c.is_ascii_alphanumeric(), "")
-}
-
-fn file_belongs_to_unchanged_mod(lower_rel_path: &str, unchanged_stems: &BTreeSet<String>) -> bool {
-    let Some(after_cfg) = lower_rel_path.strip_prefix("config/") else {
-        return false;
-    };
-    let first_seg = after_cfg.split('/').next().unwrap_or(after_cfg);
-    let stem = first_seg
-        .strip_suffix(".cfg")
-        .or_else(|| first_seg.strip_suffix(".json"))
-        .unwrap_or(first_seg)
-        .replace(|c: char| !c.is_ascii_alphanumeric(), "");
-    !stem.is_empty() && unchanged_stems.contains(&stem)
+    None
 }
 
 #[cfg(test)]
@@ -563,10 +458,9 @@ mod tests {
             "general {\n    B:fastChunkBake=true\n    S:configVersion=2.0\n}\n".into(),
         );
 
-        let (plans, _) = compute_smart_settings_plan(&MergeInputs {
+        let plans = compute_smart_settings_plan(&MergeInputs {
             rules: &rules,
             old_bundle: &old_bundle,
-            old_local_snapshot: None,
             user_old: &user_old,
             new_bundle: &new_bundle,
             source_variant: JavaVariant::Java8,
