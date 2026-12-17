@@ -1,18 +1,12 @@
 use std::fs::{self, File};
-use std::time::Duration;
 
 use tempfile::tempdir;
-use upgradenh_core::baseline::pipeline::{
-    BaselineRepoIndex, CaptureOptions, capture_baseline_bundle, compute_sync_plan,
-    update_baseline_repo_index,
-};
 use upgradenh_core::baseline::{BaselineBundle, write_bundle_zst};
-use upgradenh_core::release::{self, GtnhReleaseEntry};
 use upgradenh_core::zip_io::SimpleZipWriter;
 use upgradenh_core::{
     CancelToken, JavaVariant, PlanOptions, PrismCaptureStatus, TargetSource, build_upgrade_plan,
     check_required_baselines, execute_upgrade_plan, finalize_prism_baseline_capture,
-    poll_prism_baseline_status, prepare_prism_baseline_instance,
+    poll_prism_baseline_status, prepare_prism_baseline_instance, release,
 };
 
 #[test]
@@ -306,6 +300,15 @@ fn full_end_to_end_upgrade_and_selective_save_filtering() {
 #[test]
 #[cfg(unix)]
 fn phase5_baseline_pipeline_capture_and_index_update() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use upgradenh_core::baseline::pipeline::{
+        BaselineRepoIndex, CaptureOptions, capture_baseline_bundle, compute_sync_plan,
+        update_baseline_repo_index,
+    };
+    use upgradenh_core::release::GtnhReleaseEntry;
+
     let dir = tempdir().unwrap();
     let zip_path = dir.path().join("GT_New_Horizons_2.8.0_Java_17-25.zip");
     {
@@ -327,11 +330,7 @@ fn phase5_baseline_pipeline_capture_and_index_update() {
         "#!/usr/bin/env bash\nset -e\nmkdir -p \"$UPGRADENH_MC_DIR/logs\" \"$UPGRADENH_MC_DIR/config\"\nrm -f \"$UPGRADENH_MC_DIR/config/modpack-update\"\necho 'fov:0.0' > \"$UPGRADENH_MC_DIR/options.txt\"\necho -e 'general {\\n    B:firstLaunchGenerated=true\\n}' > \"$UPGRADENH_MC_DIR/config/generated.cfg\"\necho '[FML]: Forge Mod Loader has successfully loaded 312 mods' > \"$UPGRADENH_MC_DIR/logs/fml-client-latest.log\"\nsleep 10\n",
     )
     .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
 
     let baselines_dir = dir.path().join("baselines");
     let out_bundle = baselines_dir.join("2.8.0/java17-25.bundle.zst");

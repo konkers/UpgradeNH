@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -28,6 +28,7 @@ pub fn reflink_or_copy(src: &Path, dest: &Path) -> Result<bool> {
 
 #[cfg(target_os = "linux")]
 fn try_os_reflink(src: &Path, dest: &Path) -> bool {
+    use std::fs::File;
     use std::os::unix::io::AsRawFd;
 
     // Linux FICLONE ioctl constant: _IOW(0x94, 9, int) = 0x40049409.
