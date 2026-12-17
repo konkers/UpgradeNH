@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust nightly toolchain for rustfmt
         uses: dtolnay/rust-toolchain@nightly
@@ -48,7 +48,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -104,7 +104,7 @@ jobs:
           7z a -tzip -mx=9 "dist/upgradenh-cli-${{ matrix.target }}.zip" target/release/upgradenh-cli.exe
 
       - name: Upload GUI release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: upgradenh-${{ matrix.target }}
           path: dist/upgradenh-${{ matrix.target }}.*
@@ -113,7 +113,7 @@ jobs:
           retention-days: 14
 
       - name: Upload CLI release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: upgradenh-cli-${{ matrix.target }}
           path: dist/upgradenh-cli-${{ matrix.target }}.*
