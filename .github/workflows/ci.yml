@@ -14,21 +14,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  fmt:
-    name: Format check (nightly rustfmt)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust nightly toolchain for rustfmt
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rustfmt
-
-      - name: Check formatting
-        run: cargo +nightly fmt --all -- --check
-
   build-and-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -50,10 +35,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Install Rust nightly rustfmt
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - name: Install cargo-machete and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete,cargo-deny
 
       - name: Cache Cargo dependencies & build artifacts
         uses: Swatinem/rust-cache@v2
@@ -72,36 +67,10 @@ jobs:
             libvulkan-dev \
             libfontconfig1-dev
 
-      - name: Lint with Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run tests
-        run: cargo test --workspace
-
-      - name: Build release binaries
-        run: cargo build --workspace --release
-
-      - name: Package release archives (Linux .tar.xz)
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p dist
-          XZ_OPT="-6" tar -C target/release -cJf "dist/upgradenh-${{ matrix.target }}.tar.xz" upgradenh
-          XZ_OPT="-6" tar -C target/release -cJf "dist/upgradenh-cli-${{ matrix.target }}.tar.xz" upgradenh-cli
-
-      - name: Package release archives (macOS .zip)
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p dist
-          zip -9 -j "dist/upgradenh-${{ matrix.target }}.zip" target/release/upgradenh
-          zip -9 -j "dist/upgradenh-cli-${{ matrix.target }}.zip" target/release/upgradenh-cli
-
-      - name: Package release archives (Windows .zip)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          7z a -tzip -mx=9 "dist/upgradenh-${{ matrix.target }}.zip" target/release/upgradenh.exe
-          7z a -tzip -mx=9 "dist/upgradenh-cli-${{ matrix.target }}.zip" target/release/upgradenh-cli.exe
+      - name: Run CI checks, release build, and packaging
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo xtask ci-build --stream
 
       - name: Upload GUI release archive
         uses: actions/upload-artifact@v7
