@@ -4,6 +4,7 @@ members = [
     "crates/upgradenh-core",
     "crates/upgradenh-cli",
     "crates/upgradenh-gui",
+    "xtask",
 ]
 
 [workspace.package]
