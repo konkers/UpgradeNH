@@ -1,12 +1,17 @@
 [graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
 all-features = false
 no-default-features = false
 
 [advisories]
+unmaintained = "all"
 ignore = [
-    # Direct dep in upgradenh-core; unmaintained advisory (not a security vuln).
-    "RUSTSEC-2026-0543", # chrono
-    # Transitive deps via gpui / cosmic-text / zbus / accesskit; unmaintained advisories.
+    # Transitive unmaintained deps pinned by `gpui = "=0.3.0"` (via cosmic-text, ashpd, and
+    # accesskit_unix). Re-evaluate and remove when upgrading to a newer `gpui` release.
     "RUSTSEC-2026-0192", # ttf-parser
     "RUSTSEC-2026-0370", # zvariant
     "RUSTSEC-2026-0371", # zbus_names
@@ -34,7 +39,8 @@ allow = [
 
 [bans]
 multiple-versions = "allow"
-wildcards = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

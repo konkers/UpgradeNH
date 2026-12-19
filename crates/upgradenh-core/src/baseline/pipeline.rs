@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
@@ -169,7 +169,7 @@ fn capture_inner(work_dir: &Path, opts: &CaptureOptions) -> Result<BaselineIndex
     let mut first_launch_snap = snapshot_minecraft_dir(&mc_dir, false)?;
     sanitize_snapshot_noise(&mut first_launch_snap, work_dir);
 
-    let captured_at_utc = Utc::now().to_rfc3339();
+    let captured_at_utc = Timestamp::now().to_string();
     let metadata = BaselineMetadata {
         schema_version: BASELINE_SCHEMA_VERSION,
         gtnh_version: opts.gtnh_version.clone(),
@@ -363,7 +363,7 @@ pub fn update_baseline_repo_index(
         BaselineRepoIndex::default()
     };
     index.schema_version = BASELINE_SCHEMA_VERSION;
-    index.updated_at_utc = Utc::now().to_rfc3339();
+    index.updated_at_utc = Timestamp::now().to_string();
 
     if baselines_dir.is_dir() {
         for entry in WalkDir::new(baselines_dir).into_iter().flatten() {

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use jiff::Timestamp;
 use walkdir::WalkDir;
 
 use crate::baseline::{
@@ -203,7 +203,7 @@ pub fn prepare_prism_baseline_instance(
     fs::create_dir_all(prism_instances_dir)?;
     let staging_dir = prism_instances_dir.join(format!(
         ".upgradenh-baseline-staging-{}",
-        Utc::now().timestamp_millis()
+        Timestamp::now().as_millisecond()
     ));
     fs::create_dir_all(&staging_dir)?;
 
@@ -379,7 +379,7 @@ pub fn finalize_prism_baseline_capture(
                 .unwrap_or_default(),
             source_zip_sha256: String::new(),
             upgradenh_version: env!("CARGO_PKG_VERSION").to_string(),
-            captured_at_utc: Utc::now().to_rfc3339(),
+            captured_at_utc: Timestamp::now().to_string(),
         }),
         shipped: prepared.shipped_snapshot.clone(),
         first_launch,
@@ -826,7 +826,7 @@ pub fn execute_upgrade_plan(
     let staging_dir = plan.output_parent_dir.join(format!(
         ".upgradenh-staging-{}-{}",
         std::process::id(),
-        Utc::now().timestamp_millis()
+        Timestamp::now().as_millisecond()
     ));
     fs::create_dir_all(&staging_dir)?;
 
@@ -1098,7 +1098,7 @@ fn execute_in_staging(
     fs::create_dir_all(staging_dir.join(".upgradenh"))?;
 
     let receipt = UpgradeReceipt {
-        upgraded_at_utc: Utc::now().to_rfc3339(),
+        upgraded_at_utc: Timestamp::now().to_string(),
         new_instance_dir: final_dir.to_path_buf(),
         source_name: plan.source.name.clone(),
         target_version: plan.target.version_label(),
