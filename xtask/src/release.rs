@@ -383,7 +383,7 @@ fn run_prepare(ctx: &Context) -> std::result::Result<(), TaskError> {
             ctx.command("git")
                 .args(["add", "Cargo.toml", "Cargo.lock", INFO_PLIST_REL])
                 .run()?;
-            let commit_msg = format!("chore(release): {}", meta.tag);
+            let commit_msg = format!("Release {}", meta.tag);
             ctx.command("git")
                 .args(["commit", "-m", &commit_msg])
                 .run()?;
