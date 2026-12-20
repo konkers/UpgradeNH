@@ -7,10 +7,6 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
-use upgradenh_core::baseline::pipeline::{
-    BaselineRepoIndex, CaptureOptions, capture_baseline_bundle, compute_sync_plan,
-    update_baseline_repo_index,
-};
 use upgradenh_core::launcher::{
     detect_gtnh_version, detect_java_variant, resolve_minecraft_subdir,
 };
@@ -21,8 +17,9 @@ use upgradenh_core::release::{
 use upgradenh_core::{
     BackupsPolicy, CancelToken, CoreEvent, JavaVariant, MergeDisposition, PlanOptions,
     PrismCaptureStatus, ResolutionChoice, TargetSource, UpgradePlan, build_upgrade_plan,
-    check_required_baselines, discover_instances, execute_upgrade_plan,
-    finalize_prism_baseline_capture, poll_prism_baseline_status, prepare_prism_baseline_instance,
+    check_required_baselines, discover_instances, execute_upgrade_plan, fetch_from_index,
+    fetch_remote_baseline_index, finalize_prism_baseline_capture, poll_prism_baseline_status,
+    prepare_prism_baseline_instance,
 };
 
 #[derive(Parser)]
@@ -131,58 +128,6 @@ enum Commands {
         #[arg(long)]
         plan: PathBuf,
     },
-
-    /// Companion `upgradenh-baselines` CI pipeline subcommands (sync-plan, capture, update-index)
-    Baseline {
-        #[command(subcommand)]
-        action: BaselineCommands,
-    },
-}
-
-#[derive(Subcommand)]
-enum BaselineCommands {
-    /// Compute missing/outdated `(version, variant)` GitHub Actions matrix JSON against index.json
-    SyncPlan {
-        #[arg(long)]
-        index: PathBuf,
-        #[arg(long, default_value_t = 6)]
-        max_jobs: usize,
-        #[arg(long)]
-        target_version: Option<String>,
-        #[arg(long)]
-        force_resync: bool,
-        #[arg(long)]
-        output: Option<PathBuf>,
-    },
-
-    /// Headlessly boot a GTNH client zip under Xvfb, watch FML logs, sanitize noise, and pack `.bundle.zst`
-    Capture {
-        #[arg(long)]
-        version: String,
-        #[arg(long, value_enum)]
-        variant: VariantArg,
-        #[arg(long)]
-        zip_url: String,
-        #[arg(long)]
-        out: PathBuf,
-        #[arg(long)]
-        meta_out: Option<PathBuf>,
-        #[arg(long, default_value_t = 480)]
-        timeout_secs: u64,
-        /// Optional custom launch command tokens (overrides default `xvfb-run ... prismlauncher --launch`)
-        #[arg(long, num_args = 1..)]
-        launch_cmd: Option<Vec<String>>,
-    },
-
-    /// Atomically update `index.json` from `.bundle.zst` files or `.meta.json` sidecars (`GIT_LFS_SKIP_SMUDGE=1` safe)
-    UpdateIndex {
-        #[arg(long)]
-        baselines_dir: PathBuf,
-        #[arg(long)]
-        index: PathBuf,
-        #[arg(long)]
-        cdn_base: Option<String>,
-    },
 }
 
 fn main() -> Result<()> {
@@ -268,7 +213,6 @@ fn main() -> Result<()> {
             print_plan_summary(&plan);
             run_executor(&plan)
         }
-        Commands::Baseline { action } => cmd_baseline(action),
     }
 }
 
@@ -346,7 +290,46 @@ fn run_planner(
         }),
     };
 
-    let check = check_required_baselines(&source_path, &target, &plan_opts)?;
+    let mut check = check_required_baselines(&source_path, &target, &plan_opts)?;
+    if !check.missing.is_empty() {
+        let fetch_pb = spinner("Checking upgradenh-baselines for precomputed baselines...");
+        if let Ok(remote_index) = fetch_remote_baseline_index(None) {
+            let cancel = CancelToken::new();
+            let mut downloaded_any = false;
+            for missing in &check.missing {
+                let mut progress_cb = |ev: CoreEvent| match ev {
+                    CoreEvent::Phase { title } => fetch_pb.set_message(title),
+                    CoreEvent::Progress { item, .. } => fetch_pb.set_message(item),
+                    _ => {}
+                };
+                if let Ok(Some(saved_path)) = fetch_from_index(
+                    &remote_index,
+                    &missing.gtnh_version,
+                    missing.java_variant,
+                    &cancel,
+                    &mut progress_cb,
+                ) {
+                    fetch_pb.suspend(|| {
+                        println!(
+                            "{} Downloaded GTNH {} ({}) baseline -> {}",
+                            style("✓").green().bold(),
+                            missing.gtnh_version,
+                            missing.java_variant.as_slug(),
+                            style(saved_path.display()).dim()
+                        );
+                    });
+                    downloaded_any = true;
+                }
+            }
+            fetch_pb.finish_and_clear();
+            if downloaded_any {
+                check = check_required_baselines(&source_path, &target, &plan_opts)?;
+            }
+        } else {
+            fetch_pb.finish_and_clear();
+        }
+    }
+
     if !check.missing.is_empty() {
         println!(
             "\n{} Clean first-launch baselines are required before planning:",
@@ -761,83 +744,6 @@ fn run_executor(plan: &UpgradePlan) -> Result<()> {
         }
     );
     Ok(())
-}
-
-fn cmd_baseline(action: BaselineCommands) -> Result<()> {
-    match action {
-        BaselineCommands::SyncPlan {
-            index,
-            max_jobs,
-            target_version,
-            force_resync,
-            output,
-        } => {
-            let existing = if index.is_file() {
-                serde_json::from_str::<BaselineRepoIndex>(&fs::read_to_string(&index)?)?
-            } else {
-                BaselineRepoIndex::default()
-            };
-            let upstream = fetch_gtnh_versions_catalog()?;
-            let matrix = compute_sync_plan(
-                &upstream,
-                &existing,
-                max_jobs,
-                target_version.as_deref(),
-                force_resync,
-            );
-            let json = serde_json::to_string_pretty(&matrix)?;
-            if let Some(out_path) = output {
-                fs::write(out_path, &json)?;
-            }
-            println!("{json}");
-            Ok(())
-        }
-        BaselineCommands::Capture {
-            version,
-            variant,
-            zip_url,
-            out,
-            meta_out,
-            timeout_secs,
-            launch_cmd,
-        } => {
-            let pb = spinner("Capturing headless first-launch baseline bundle...");
-            let rec = capture_baseline_bundle(&CaptureOptions {
-                gtnh_version: version,
-                java_variant: variant.into(),
-                zip_source: zip_url,
-                out_bundle_path: out.clone(),
-                out_meta_sidecar: meta_out,
-                custom_launch_cmd: launch_cmd,
-                timeout: Duration::from_secs(timeout_secs),
-            })?;
-            pb.finish_and_clear();
-            println!(
-                "{} Captured {} ({}) -> {} ({} bytes, sha256={})",
-                style("✓").green().bold(),
-                rec.gtnh_version,
-                rec.java_variant.as_slug(),
-                out.display(),
-                rec.size_bytes,
-                &rec.lfs_sha256[..12]
-            );
-            Ok(())
-        }
-        BaselineCommands::UpdateIndex {
-            baselines_dir,
-            index,
-            cdn_base,
-        } => {
-            let updated = update_baseline_repo_index(&baselines_dir, &index, cdn_base.as_deref())?;
-            println!(
-                "{} Updated {} ({} tracked GTNH versions)",
-                style("✓").green().bold(),
-                index.display(),
-                updated.versions.len()
-            );
-            Ok(())
-        }
-    }
 }
 
 fn spinner(msg: &str) -> ProgressBar {

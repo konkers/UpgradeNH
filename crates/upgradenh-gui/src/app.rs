@@ -16,7 +16,7 @@ use upgradenh_core::{
     BackupsPolicy, BaselineCheckResult, CancelToken, CleanupItem, CleanupItemKind, CoreEvent,
     DataActionKind, InstanceMetadata, JavaVariant, MergeDisposition, PlanOptions,
     PreparedBaselineInstance, PrismCaptureStatus, TargetSource, UpgradePlan, UpgradeReceipt,
-    engine, launcher,
+    baseline, engine, launcher,
 };
 
 use crate::theme::Palette;
@@ -322,11 +322,15 @@ impl UpgradeWizardApp {
         self.error_banner = None;
         match engine::check_required_baselines(&src, &target, &PlanOptions::default()) {
             Ok(check) => {
+                let has_missing = !check.missing.is_empty();
                 self.baseline_check = Some(check);
                 self.prepared_baseline = None;
                 self.baseline_capture_status = PrismCaptureStatus::WaitingForLaunch;
                 self.baseline_poll_task = None;
                 self.set_step(WizardStep::BaselineCapture);
+                if has_missing {
+                    self.try_fetch_remote_baselines(src, target, cx);
+                }
                 cx.notify();
             }
             Err(e) => {
@@ -334,6 +338,95 @@ impl UpgradeWizardApp {
                 cx.notify();
             }
         }
+    }
+
+    fn try_fetch_remote_baselines(
+        &mut self,
+        src: PathBuf,
+        target: TargetSource,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(check) = self.baseline_check.clone() else {
+            return;
+        };
+        let missing_list = check.missing;
+        if missing_list.is_empty() || self.busy_status.is_some() {
+            return;
+        }
+
+        let cancel = CancelToken::new();
+        self.cancel_token = Some(cancel.clone());
+        self.busy_started_at = Some(Instant::now());
+        self.busy_status = Some("Checking upgradenh-baselines for precomputed baselines...".into());
+        self.progress_ratio = None;
+        self.progress_detail = None;
+        self.ensure_heartbeat(cx);
+
+        let (tx, mut rx) = mpsc::unbounded::<CoreEvent>();
+        let (done_tx, mut done_rx) = mpsc::unbounded();
+        std::thread::spawn(move || {
+            let mut fetched_any = false;
+            if let Ok(index) = baseline::fetch_remote_baseline_index(None) {
+                for item in &missing_list {
+                    let mut forward = |ev: CoreEvent| {
+                        let _ = tx.unbounded_send(ev);
+                    };
+                    if let Ok(Some(_)) = baseline::fetch_from_index(
+                        &index,
+                        &item.gtnh_version,
+                        item.java_variant,
+                        &cancel,
+                        &mut forward,
+                    ) {
+                        fetched_any = true;
+                    }
+                }
+            }
+            drop(tx);
+            let refreshed = if fetched_any {
+                engine::check_required_baselines(&src, &target, &PlanOptions::default()).ok()
+            } else {
+                None
+            };
+            let _ = done_tx.unbounded_send(refreshed);
+        });
+
+        self.active_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.next().await {
+                let _ = this.update(cx, |app, cx| {
+                    match ev {
+                        CoreEvent::Phase { title } => {
+                            app.busy_status = Some(title);
+                            app.progress_ratio = None;
+                            app.progress_detail = None;
+                        }
+                        CoreEvent::Progress {
+                            current,
+                            total,
+                            item,
+                        } => {
+                            app.progress_ratio = Some((current, total));
+                            app.progress_detail = Some(item);
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            }
+            if let Some(refreshed_opt) = done_rx.next().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.busy_status = None;
+                    app.busy_started_at = None;
+                    app.progress_ratio = None;
+                    app.progress_detail = None;
+                    app.cancel_token = None;
+                    if let Some(refreshed) = refreshed_opt {
+                        app.baseline_check = Some(refreshed);
+                    }
+                    cx.notify();
+                });
+            }
+        }));
     }
 
     fn continue_from_baselines(&mut self, cx: &mut Context<Self>) {

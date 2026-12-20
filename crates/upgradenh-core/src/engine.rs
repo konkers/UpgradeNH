@@ -766,11 +766,17 @@ fn assess_custom_mods(
         return flagged;
     }
 
-    let z1_hashes: BTreeSet<&String> = old_bundle.shipped.mod_hashes.values().collect();
+    let z1_hashes: BTreeSet<&String> = old_bundle
+        .shipped
+        .mod_hashes
+        .values()
+        .chain(old_bundle.first_launch.mod_hashes.values())
+        .collect();
     let z1_names: BTreeSet<String> = old_bundle
         .shipped
         .mod_hashes
         .keys()
+        .chain(old_bundle.first_launch.mod_hashes.keys())
         .map(|k| k.to_ascii_lowercase())
         .collect();
     let target_has_angelica = new_bundle

@@ -389,13 +389,32 @@ pub fn parse_versions_catalog_json(body: &serde_json::Value) -> Result<Vec<GtnhR
             .and_then(|v| v.as_str())
             .map(ToString::to_string);
 
-        let (j8, j17) = default_mmc_zip_urls(ver);
+        let (fallback_j8, fallback_j17) = default_mmc_zip_urls(ver);
+        let (java8_zip_url, java17_25_zip_url) =
+            if let Some(mmc) = info.get("mmc").and_then(|v| v.as_object()) {
+                let j8 = mmc
+                    .get("java8Url")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string);
+                let j17 = mmc
+                    .get("java17_2XUrl")
+                    .or_else(|| mmc.get("java17_25Url"))
+                    .or_else(|| mmc.get("java17_21Url"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string);
+                (j8, j17)
+            } else {
+                (Some(fallback_j8), Some(fallback_j17))
+            };
+
         list.push(GtnhReleaseEntry {
             version: ver.clone(),
             channel,
             release_date,
-            java8_zip_url: Some(j8),
-            java17_25_zip_url: Some(j17),
+            java8_zip_url,
+            java17_25_zip_url,
         });
     }
     list.sort_by(|a, b| {
@@ -407,22 +426,51 @@ pub fn parse_versions_catalog_json(body: &serde_json::Value) -> Result<Vec<GtnhR
 }
 
 pub fn default_mmc_zip_urls(version: &str) -> (String, String) {
-    let j8 = format!("{GTNH_MMC_BASE_URL}GT_New_Horizons_{version}_Java_8.zip");
-    // GTNH >= 2.9 names modern packages `Java_17-26.zip`; 2.7-2.8 used `Java_17-25.zip`
-    let modern_suffix = if is_gtnh_2_9_or_newer(version) {
-        "Java_17-26"
+    let lower = version.to_ascii_lowercase();
+    let is_prerelease = lower.contains("-beta") || lower.contains("-rc");
+    let base = if is_prerelease {
+        format!("{GTNH_MMC_BASE_URL}betas/")
     } else {
-        "Java_17-25"
+        GTNH_MMC_BASE_URL.to_string()
     };
-    let j17 = format!("{GTNH_MMC_BASE_URL}GT_New_Horizons_{version}_{modern_suffix}.zip");
+
+    let j8 = format!("{base}GT_New_Horizons_{version}_Java_8.zip");
+    let modern_suffix = modern_java_zip_suffix(version);
+    let j17 = format!("{base}GT_New_Horizons_{version}_{modern_suffix}.zip");
     (j8, j17)
 }
 
-fn is_gtnh_2_9_or_newer(version: &str) -> bool {
+fn modern_java_zip_suffix(version: &str) -> &'static str {
     let mut parts = version.split(['.', '-']);
     let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    major > 2 || (major == 2 && minor >= 9)
+
+    if major > 2 || (major == 2 && minor >= 9) {
+        let lower = version.to_ascii_lowercase();
+        if lower == "2.9.0-beta-1" || lower == "2.9.0-beta-2" {
+            return "Java_17-25";
+        }
+        return "Java_17-26";
+    }
+    if major == 2 && minor == 8 {
+        if version.eq_ignore_ascii_case("2.8.0-rc-1") {
+            return "Java_17-24";
+        }
+        if version.to_ascii_lowercase().starts_with("2.8.0-beta") {
+            return "Java_17-21";
+        }
+        return "Java_17-25";
+    }
+    if major == 2 && (5..=7).contains(&minor) {
+        if version.eq_ignore_ascii_case("2.5.0-beta-1") {
+            return "Java_17-20";
+        }
+        return "Java_17-21";
+    }
+    if major == 2 && minor == 4 {
+        return "Java_17-20";
+    }
+    "Java_17-25"
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {

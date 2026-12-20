@@ -38,6 +38,29 @@ pub struct BaselineBundle {
     pub first_launch: StateSnapshot,
 }
 
+/// Catalog stored as plain-Git `index.json` in `upgradenh-baselines`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BaselineRepoIndex {
+    pub schema_version: u32,
+    pub updated_at_utc: String,
+    pub versions: BTreeMap<String, BTreeMap<String, BaselineIndexRecord>>,
+}
+
+/// Metadata and download coordinates for a single `(gtnh_version, java_variant)` baseline bundle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BaselineIndexRecord {
+    pub gtnh_version: String,
+    pub java_variant: JavaVariant,
+    pub schema_version: u32,
+    pub bundle_rel_path: String,
+    #[serde(alias = "bundle_sha256")]
+    pub lfs_sha256: String,
+    pub size_bytes: u64,
+    pub cdn_download_url: Option<String>,
+    pub source_zip_sha256: String,
+    pub captured_at_utc: String,
+}
+
 impl BaselineBundle {
     /// Synthesize the effective `options.txt` defaults for this release.
     ///
