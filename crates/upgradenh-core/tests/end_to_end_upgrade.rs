@@ -298,77 +298,80 @@ fn full_end_to_end_upgrade_and_selective_save_filtering() {
 }
 
 #[test]
-#[cfg(unix)]
-fn phase5_baseline_pipeline_capture_and_index_update() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
+fn remote_baseline_index_fetch_verifies_sha256_and_caches_bundle() {
+    use std::collections::BTreeMap;
 
-    use upgradenh_core::baseline::pipeline::{
-        BaselineRepoIndex, CaptureOptions, capture_baseline_bundle, compute_sync_plan,
-        update_baseline_repo_index,
+    use upgradenh_core::baseline::{BASELINE_SCHEMA_VERSION, write_bundle_zst};
+    use upgradenh_core::release::{StateSnapshot, sha256_file};
+    use upgradenh_core::{
+        BaselineBundle, BaselineIndexRecord, BaselineRepoIndex, fetch_from_index,
+        fetch_remote_baseline_index,
     };
-    use upgradenh_core::release::GtnhReleaseEntry;
 
     let dir = tempdir().unwrap();
-    let zip_path = dir.path().join("GT_New_Horizons_2.8.0_Java_17-25.zip");
-    {
-        let f = File::create(&zip_path).unwrap();
-        let mut zw = SimpleZipWriter::new(f);
-        zw.add_file("minecraft/config/modpack-update", b"").unwrap();
-        zw.add_file(
-            "minecraft/config/shipped.cfg",
-            b"general {\n    B:shipped=true\n}\n",
-        )
-        .unwrap();
-        zw.finish().unwrap();
-    }
+    let cdn_dir = dir.path().join("release-cdn");
+    fs::create_dir_all(&cdn_dir).unwrap();
 
-    // Mock headless launcher script simulating FML first boot + Default-Configs sentinel deletion
-    let script_path = dir.path().join("mock_launch.sh");
-    fs::write(
-        &script_path,
-        "#!/usr/bin/env bash\nset -e\nmkdir -p \"$UPGRADENH_MC_DIR/logs\" \"$UPGRADENH_MC_DIR/config\"\nrm -f \"$UPGRADENH_MC_DIR/config/modpack-update\"\necho 'fov:0.0' > \"$UPGRADENH_MC_DIR/options.txt\"\necho -e 'general {\\n    B:firstLaunchGenerated=true\\n}' > \"$UPGRADENH_MC_DIR/config/generated.cfg\"\necho '[FML]: Forge Mod Loader has successfully loaded 312 mods' > \"$UPGRADENH_MC_DIR/logs/fml-client-latest.log\"\nsleep 10\n",
+    let mut shipped = StateSnapshot::default();
+    shipped.insert_config(
+        "config/shipped.cfg",
+        "general {\n    B:shipped=true\n}\n".into(),
+    );
+    let mut first_launch = StateSnapshot::default();
+    first_launch.insert_config("options.txt", "fov:0.0\n".into());
+
+    let bundle_path = cdn_dir.join("gtnh-2.9.99-test-java17-25.bundle.zst");
+    write_bundle_zst(
+        &bundle_path,
+        &BaselineBundle {
+            metadata: None,
+            shipped,
+            first_launch,
+        },
     )
     .unwrap();
-    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let baselines_dir = dir.path().join("baselines");
-    let out_bundle = baselines_dir.join("2.8.0/java17-25.bundle.zst");
-    let out_meta = baselines_dir.join("2.8.0/java17-25.meta.json");
+    let bundle_sha = sha256_file(&bundle_path).unwrap();
+    let size_bytes = fs::metadata(&bundle_path).unwrap().len();
 
-    let rec = capture_baseline_bundle(&CaptureOptions {
-        gtnh_version: "2.8.0".into(),
-        java_variant: JavaVariant::Java17To25,
-        zip_source: zip_path.to_string_lossy().into_owned(),
-        out_bundle_path: out_bundle.clone(),
-        out_meta_sidecar: Some(out_meta),
-        custom_launch_cmd: Some(vec![script_path.to_string_lossy().into_owned()]),
-        timeout: Duration::from_secs(15),
-    })
-    .unwrap();
+    let mut variants = BTreeMap::new();
+    variants.insert(
+        "java17-25".to_string(),
+        BaselineIndexRecord {
+            gtnh_version: "2.9.99-test".into(),
+            java_variant: JavaVariant::Java17To25,
+            schema_version: BASELINE_SCHEMA_VERSION,
+            bundle_rel_path: "gtnh-2.9.99-test-java17-25.bundle.zst".into(),
+            lfs_sha256: bundle_sha,
+            size_bytes,
+            cdn_download_url: Some(format!("file://{}", bundle_path.display())),
+            source_zip_sha256: String::new(),
+            captured_at_utc: "2026-12-18T00:00:00Z".into(),
+        },
+    );
+    let mut versions = BTreeMap::new();
+    versions.insert("2.9.99-test".to_string(), variants);
 
-    assert_eq!(rec.gtnh_version, "2.8.0");
-    assert!(out_bundle.is_file());
-
+    let index = BaselineRepoIndex {
+        schema_version: BASELINE_SCHEMA_VERSION,
+        updated_at_utc: "2026-12-18T00:00:00Z".into(),
+        versions,
+    };
     let index_path = dir.path().join("index.json");
-    let updated_idx = update_baseline_repo_index(
-        &baselines_dir,
-        &index_path,
-        Some("https://github.com/example/upgradenh-baselines/releases/download/baselines-cdn"),
-    )
-    .unwrap();
-    assert!(updated_idx.versions["2.8.0"].contains_key("java17-25"));
+    fs::write(&index_path, serde_json::to_string_pretty(&index).unwrap()).unwrap();
 
-    // Verify `sync-plan` skips already up-to-date `2.8.0 java17-25` while scheduling missing `java8`
-    let upstream = vec![GtnhReleaseEntry {
-        version: "2.8.0".into(),
-        channel: "Stable release".into(),
-        release_date: None,
-        java8_zip_url: Some("https://example.com/2.8.0_j8.zip".into()),
-        java17_25_zip_url: Some("https://example.com/2.8.0_j17.zip".into()),
-    }];
-    let matrix = compute_sync_plan(&upstream, &updated_idx, 6, None, false);
-    assert_eq!(matrix.include.len(), 1);
-    assert_eq!(matrix.include[0].variant, "java8");
-    let _ = BaselineRepoIndex::default();
+    let index_url = format!("file://{}", index_path.display());
+    let fetched_idx = fetch_remote_baseline_index(Some(&index_url)).unwrap();
+    let cached_path = fetch_from_index(
+        &fetched_idx,
+        "2.9.99-test",
+        JavaVariant::Java17To25,
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap()
+    .expect("remote baseline bundle should be cached");
+
+    assert!(cached_path.is_file());
+    let _ = fs::remove_file(&cached_path);
 }
