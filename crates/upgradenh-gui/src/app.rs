@@ -66,6 +66,13 @@ enum ActiveScrollbar {
     DataList,
     SmartSettings,
     CleanupList,
+    CacheModalList,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanupScope {
+    WizardStep,
+    Modal,
 }
 
 pub struct UpgradeWizardApp {
@@ -86,6 +93,7 @@ pub struct UpgradeWizardApp {
     data_scroll_handle: ScrollHandle,
     settings_scroll_handle: ScrollHandle,
     cleanup_scroll_handle: ScrollHandle,
+    cache_modal_scroll_handle: ScrollHandle,
     dragging_scrollbar: Option<ActiveScrollbar>,
     last_viewport_size: Option<Size<Pixels>>,
     scroll_layout_dirty: bool,
@@ -109,10 +117,16 @@ pub struct UpgradeWizardApp {
     error_banner: Option<String>,
     receipt: Option<UpgradeReceipt>,
     cleanup_items: Vec<CleanupItem>,
+    cache_bytes: Option<u64>,
+    cache_modal_open: bool,
+    cache_modal_items: Vec<CleanupItem>,
+    cache_modal_error: Option<String>,
+    cache_modal_status: Option<String>,
 
     cancel_token: Option<CancelToken>,
     active_task: Option<Task<()>>,
     releases_task: Option<Task<()>>,
+    cache_scan_task: Option<Task<()>>,
     heartbeat_task: Option<Task<()>>,
     baseline_poll_task: Option<Task<()>>,
 }
@@ -138,6 +152,7 @@ impl UpgradeWizardApp {
             data_scroll_handle: ScrollHandle::new(),
             settings_scroll_handle: ScrollHandle::new(),
             cleanup_scroll_handle: ScrollHandle::new(),
+            cache_modal_scroll_handle: ScrollHandle::new(),
             dragging_scrollbar: None,
             last_viewport_size: None,
             scroll_layout_dirty: true,
@@ -158,13 +173,20 @@ impl UpgradeWizardApp {
             error_banner: None,
             receipt: None,
             cleanup_items: Vec::new(),
+            cache_bytes: None,
+            cache_modal_open: false,
+            cache_modal_items: Vec::new(),
+            cache_modal_error: None,
+            cache_modal_status: None,
             cancel_token: None,
             active_task: None,
             releases_task: None,
+            cache_scan_task: None,
             heartbeat_task: None,
             baseline_poll_task: None,
         };
         app.fetch_online_versions(cx);
+        app.refresh_cache_usage(cx);
         app
     }
 
@@ -219,6 +241,7 @@ impl UpgradeWizardApp {
                 let _ = this.update(cx, |app, cx| {
                     app.selected_source = Some(folder);
                     app.error_banner = None;
+                    app.refresh_cache_usage(cx);
                     cx.notify();
                 });
             }
@@ -422,6 +445,7 @@ impl UpgradeWizardApp {
                     app.cancel_token = None;
                     if let Some(refreshed) = refreshed_opt {
                         app.baseline_check = Some(refreshed);
+                        app.refresh_cache_usage(cx);
                     }
                     cx.notify();
                 });
@@ -489,6 +513,7 @@ impl UpgradeWizardApp {
                             app.error_banner = Some(format!("{e:#}"));
                         }
                     }
+                    app.refresh_cache_usage(cx);
                     cx.notify();
                 });
             }
@@ -569,6 +594,7 @@ impl UpgradeWizardApp {
                             app.error_banner = Some(format!("{e:#}"));
                         }
                     }
+                    app.refresh_cache_usage(cx);
                     cx.notify();
                 });
             }
@@ -635,6 +661,7 @@ impl UpgradeWizardApp {
                             app.prepared_baseline = None;
                             app.baseline_poll_task = None;
                             app.baseline_capture_status = PrismCaptureStatus::WaitingForLaunch;
+                            app.refresh_cache_usage(cx);
                             app.start_planning(cx);
                         }
                         Err(e) => {
@@ -676,6 +703,7 @@ impl UpgradeWizardApp {
             ActiveScrollbar::DataList => &self.data_scroll_handle,
             ActiveScrollbar::SmartSettings => &self.settings_scroll_handle,
             ActiveScrollbar::CleanupList => &self.cleanup_scroll_handle,
+            ActiveScrollbar::CacheModalList => &self.cache_modal_scroll_handle,
         }
     }
 
@@ -907,31 +935,161 @@ impl UpgradeWizardApp {
                         }
                         Err(e) => app.error_banner = Some(format!("{e:#}")),
                     }
+                    app.refresh_cache_usage(cx);
                     cx.notify();
                 });
             }
         }));
     }
 
-    fn enter_cleanup_step(&mut self, cx: &mut Context<Self>) {
-        let instances_dir = self
-            .plan
+    fn cleanup_instances_dir(&self) -> Option<PathBuf> {
+        self.plan
             .as_ref()
-            .map(|p| p.output_parent_dir.as_path())
-            .or_else(|| self.selected_source.as_deref().and_then(|p| p.parent()));
-        self.cleanup_items = engine::discover_cleanup_items(instances_dir);
+            .map(|p| p.output_parent_dir.clone())
+            .or_else(|| {
+                self.selected_source
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+            })
+            .or_else(|| {
+                self.discovered
+                    .first()
+                    .and_then(|i| i.root_dir.parent())
+                    .map(Path::to_path_buf)
+            })
+    }
+
+    fn cleanup_items(&self, scope: CleanupScope) -> &[CleanupItem] {
+        match scope {
+            CleanupScope::WizardStep => &self.cleanup_items,
+            CleanupScope::Modal => &self.cache_modal_items,
+        }
+    }
+
+    fn cleanup_items_mut(&mut self, scope: CleanupScope) -> &mut Vec<CleanupItem> {
+        match scope {
+            CleanupScope::WizardStep => &mut self.cleanup_items,
+            CleanupScope::Modal => &mut self.cache_modal_items,
+        }
+    }
+
+    fn cleanup_selection_summary(&self, scope: CleanupScope) -> (usize, u64) {
+        let items = self.cleanup_items(scope);
+        let count = items.iter().filter(|i| i.selected).count();
+        let bytes = items
+            .iter()
+            .filter(|i| i.selected)
+            .map(|i| i.size_bytes)
+            .sum();
+        (count, bytes)
+    }
+
+    fn is_operation_busy(&self) -> bool {
+        self.busy_status.is_some() || self.planning_in_progress
+    }
+
+    fn discover_and_sync_cleanup_items(&mut self) -> Vec<CleanupItem> {
+        let instances_dir = self.cleanup_instances_dir();
+        let items = engine::discover_cleanup_items(instances_dir.as_deref());
+        self.cache_bytes = Some(items.iter().map(|i| i.size_bytes).sum());
+        items
+    }
+
+    fn refresh_cache_usage(&mut self, cx: &mut Context<Self>) {
+        let instances_dir = self.cleanup_instances_dir();
+        let job = cx.background_spawn(async move {
+            let items = engine::discover_cleanup_items(instances_dir.as_deref());
+            items.iter().map(|i| i.size_bytes).sum::<u64>()
+        });
+        self.cache_scan_task = Some(cx.spawn(async move |this, cx| {
+            let total_bytes = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.cache_bytes = Some(total_bytes);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn execute_cleanup_for_scope(&mut self, scope: CleanupScope) -> Result<(usize, u64), String> {
+        let outcome = engine::execute_cleanup_items(self.cleanup_items(scope))
+            .map_err(|e| format!("Cleanup failed: {e:#}"));
+        let refreshed = self.discover_and_sync_cleanup_items();
+        if self.cache_modal_open {
+            self.cache_modal_items = refreshed.clone();
+        }
+        if self.step == WizardStep::Cleanup {
+            self.cleanup_items = refreshed;
+        }
+        if self.step == WizardStep::BaselineCapture
+            && let (Some(src), Some(target)) = (
+                self.selected_source.as_deref(),
+                self.selected_target.as_ref(),
+            )
+            && let Ok(check) =
+                engine::check_required_baselines(src, target, &PlanOptions::default())
+        {
+            self.baseline_check = Some(check);
+        }
+        self.scroll_layout_dirty = true;
+        outcome
+    }
+
+    fn open_cache_modal(&mut self, cx: &mut Context<Self>) {
+        self.cache_modal_items = self.discover_and_sync_cleanup_items();
+        self.cache_modal_error = None;
+        self.cache_modal_status = None;
+        self.cache_modal_scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
+        self.cache_modal_open = true;
+        self.scroll_layout_dirty = true;
+        cx.notify();
+    }
+
+    fn close_cache_modal(&mut self, cx: &mut Context<Self>) {
+        self.cache_modal_open = false;
+        self.cache_modal_error = None;
+        self.cache_modal_status = None;
+        if self.dragging_scrollbar == Some(ActiveScrollbar::CacheModalList) {
+            self.dragging_scrollbar = None;
+        }
+        cx.notify();
+    }
+
+    fn execute_cache_modal_cleanup(&mut self, cx: &mut Context<Self>) {
+        if self.is_operation_busy() {
+            return;
+        }
+        match self.execute_cleanup_for_scope(CleanupScope::Modal) {
+            Ok((removed, freed)) => {
+                self.cache_modal_error = None;
+                self.cache_modal_status = Some(format!(
+                    "Removed {removed} item(s), freeing {}.",
+                    format_size_bytes(freed)
+                ));
+            }
+            Err(err) => {
+                self.cache_modal_status = None;
+                self.cache_modal_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn enter_cleanup_step(&mut self, cx: &mut Context<Self>) {
+        self.cleanup_items = self.discover_and_sync_cleanup_items();
         self.error_banner = None;
         self.set_step(WizardStep::Cleanup);
         cx.notify();
     }
 
     fn cleanup_and_close(&mut self, cx: &mut Context<Self>) {
-        match engine::execute_cleanup_items(&self.cleanup_items) {
+        match self.execute_cleanup_for_scope(CleanupScope::WizardStep) {
             Ok(_) => {
                 cx.quit();
             }
-            Err(e) => {
-                self.error_banner = Some(format!("Cleanup failed: {e:#}"));
+            Err(err) => {
+                self.error_banner = Some(err);
                 cx.notify();
             }
         }
@@ -1015,23 +1173,61 @@ impl UpgradeWizardApp {
             )
             .child(
                 div()
-                    .id("toggle-theme-btn")
-                    .cursor_pointer()
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.card)
-                    .hover(|s| s.bg(p.card_hover).border_color(p.border_hover))
-                    .text_xs()
-                    .text_color(p.fg)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
-                    .child(if p.is_dark {
-                        "Theme: Dark"
-                    } else {
-                        "Theme: Light"
-                    }),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child({
+                        let cache_label = match self.cache_bytes {
+                            Some(bytes) => format_size_bytes(bytes),
+                            None => "…".to_string(),
+                        };
+                        let has_cache = self.cache_bytes.unwrap_or(0) > 0;
+                        div()
+                            .id("cache-usage-btn")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.card)
+                            .hover(|s| s.bg(p.card_hover).border_color(p.border_hover))
+                            .text_xs()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .on_click(cx.listener(|this, _, _, cx| this.open_cache_modal(cx)))
+                            .child(div().text_color(p.muted).child("Cache:"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if has_cache { p.fg } else { p.muted })
+                                    .child(cache_label),
+                            )
+                    })
+                    .child(
+                        div()
+                            .id("toggle-theme-btn")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.card)
+                            .hover(|s| s.bg(p.card_hover).border_color(p.border_hover))
+                            .text_xs()
+                            .text_color(p.fg)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
+                            .child(if p.is_dark {
+                                "Theme: Dark"
+                            } else {
+                                "Theme: Light"
+                            }),
+                    ),
             )
     }
 
@@ -1078,6 +1274,7 @@ impl UpgradeWizardApp {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_source = Some(path_clone.clone());
+                        this.refresh_cache_usage(cx);
                         cx.notify();
                     }))
                     .child(
@@ -2847,13 +3044,8 @@ impl UpgradeWizardApp {
                     })
             }
             WizardStep::Cleanup => {
-                let sel_count = self.cleanup_items.iter().filter(|i| i.selected).count();
-                let sel_bytes: u64 = self
-                    .cleanup_items
-                    .iter()
-                    .filter(|i| i.selected)
-                    .map(|i| i.size_bytes)
-                    .sum();
+                let (sel_count, sel_bytes) =
+                    self.cleanup_selection_summary(CleanupScope::WizardStep);
 
                 div()
                     .flex_shrink_0()
@@ -2931,15 +3123,67 @@ impl UpgradeWizardApp {
         }
     }
 
-    fn render_step6_cleanup(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_cleanup_info_banner(&self, title: &str) -> impl IntoElement {
         let p = self.theme;
-        let items = self.cleanup_items.clone();
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .p_4()
+            .rounded_md()
+            .border_1()
+            .border_color(p.accent_border)
+            .bg(p.accent_tint)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.fg)
+                    .child(title.to_string()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child("Downloaded GTNH release archives, temporary baseline instances, and cached baselines are selected for cleanup by default. Uncheck any item you'd like to keep for future runs."),
+            )
+    }
+
+    fn render_cleanup_items_panel(
+        &self,
+        scope: CleanupScope,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.theme;
+        let items = self.cleanup_items(scope).to_vec();
         let item_count = items.len();
         let total_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+        let (scrollbar_id, scrollbar_kind, select_all_id, keep_all_id, list_id, item_id_prefix) =
+            match scope {
+                CleanupScope::WizardStep => (
+                    "cleanup-list-scrollbar",
+                    ActiveScrollbar::CleanupList,
+                    "cleanup-select-all",
+                    "cleanup-keep-all",
+                    "cleanup-items-list",
+                    "cleanup-item",
+                ),
+                CleanupScope::Modal => (
+                    "cache-modal-list-scrollbar",
+                    ActiveScrollbar::CacheModalList,
+                    "cache-modal-select-all",
+                    "cache-modal-keep-all",
+                    "cache-modal-items-list",
+                    "cache-modal-item",
+                ),
+            };
+        let scroll_handle = self.scroll_handle_for(scrollbar_kind);
         let cleanup_scrollbar = if item_count > 0 {
             self.render_vertical_scrollbar(
-                "cleanup-list-scrollbar",
-                ActiveScrollbar::CleanupList,
+                scrollbar_id,
+                scrollbar_kind,
                 Some((300.0, item_count as f32 * 78.0 + 16.0)),
                 cx,
             )
@@ -2947,6 +3191,244 @@ impl UpgradeWizardApp {
             None
         };
 
+        if items.is_empty() {
+            return div()
+                .flex_shrink_0()
+                .p_4()
+                .rounded_md()
+                .border_1()
+                .border_color(p.border)
+                .bg(p.card)
+                .text_xs()
+                .text_color(p.muted)
+                .child("Nothing left to clean up — no cached release archives, temporary baseline instances, or cached baselines were found.");
+        }
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.muted)
+                            .child(format!(
+                                "CACHED ARCHIVES & TEMPORARY FILES ({} total)",
+                                format_size_bytes(total_bytes)
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id(select_all_id)
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(p.accent_fg)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        for item in this.cleanup_items_mut(scope) {
+                                            item.selected = true;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Select All"),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child("·"))
+                            .child(
+                                div()
+                                    .id(keep_all_id)
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(p.accent_fg)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        for item in this.cleanup_items_mut(scope) {
+                                            item.selected = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Keep All"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .flex()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.surface)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(list_id)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .track_scroll(scroll_handle)
+                            .on_scroll(|_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .p_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .children(items.into_iter().enumerate().map(|(idx, item)| {
+                                let kind_badge = match item.kind {
+                                    CleanupItemKind::CachedReleaseZip => "Cached .zip",
+                                    CleanupItemKind::TempBaselineInstance => "Temp Baseline",
+                                    CleanupItemKind::CachedBaselineBundle => "Cached Baseline",
+                                };
+                                let is_sel = item.selected;
+                                div()
+                                    .id((item_id_prefix, idx))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .px_3()
+                                    .py_2p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(if is_sel { p.danger_fg } else { p.border })
+                                    .bg(if is_sel { p.danger_tint } else { p.card })
+                                    .hover(|s| s.border_color(p.border_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(entry) =
+                                            this.cleanup_items_mut(scope).get_mut(idx)
+                                        {
+                                            entry.selected = !entry.selected;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .w(px(16.0))
+                                                    .h(px(16.0))
+                                                    .flex_shrink_0()
+                                                    .rounded_sm()
+                                                    .border_1()
+                                                    .border_color(if is_sel {
+                                                        p.danger_fg
+                                                    } else {
+                                                        p.border_hover
+                                                    })
+                                                    .bg(if is_sel {
+                                                        p.danger_fg
+                                                    } else {
+                                                        p.surface
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(p.primary_fg)
+                                                    .child(if is_sel { "✓" } else { "" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .overflow_hidden()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .overflow_hidden()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .min_w(px(0.0))
+                                                                    .overflow_hidden()
+                                                                    .text_ellipsis()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(p.fg)
+                                                                    .child(item.label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded_sm()
+                                                                    .border_1()
+                                                                    .border_color(p.border)
+                                                                    .bg(p.surface)
+                                                                    .text_xs()
+                                                                    .text_color(p.muted)
+                                                                    .child(kind_badge),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .text_xs()
+                                                            .text_color(p.muted)
+                                                            .child(item.detail),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .text_xs()
+                                                            .text_color(p.muted)
+                                                            .child(item.path.display().to_string()),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.fg)
+                                            .child(format_size_bytes(item.size_bytes)),
+                                    )
+                            })),
+                    )
+                    .when_some(cleanup_scrollbar, |el, bar| el.child(bar)),
+            )
+    }
+
+    fn render_step6_cleanup(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .min_w(px(0.0))
@@ -2954,68 +3436,175 @@ impl UpgradeWizardApp {
             .flex_col()
             .gap_3()
             .overflow_hidden()
+            .child(self.render_cleanup_info_banner("Optional Cleanup"))
+            .child(self.render_cleanup_items_panel(CleanupScope::WizardStep, cx))
+    }
+
+    fn render_cache_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.theme;
+        let item_count = self.cache_modal_items.len();
+        let total_bytes: u64 = self.cache_modal_items.iter().map(|i| i.size_bytes).sum();
+        let (sel_count, sel_bytes) = self.cleanup_selection_summary(CleanupScope::Modal);
+        let is_busy = self.is_operation_busy();
+        let can_delete = sel_count > 0 && !is_busy;
+
+        div()
+            .id("cache-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(p.backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_cache_modal(cx)),
+            )
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .flex_shrink_0()
-                    .w_full()
-                    .p_4()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.accent_border)
-                    .bg(p.accent_tint)
+                    .id("cache-modal-card")
+                    .w(px(760.0))
+                    .max_w(relative(0.95))
+                    .h(px(560.0))
+                    .max_h(relative(0.90))
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.fg)
-                            .child("Optional Cleanup"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child("Downloaded GTNH release archives and temporary baseline instances are selected for cleanup by default. Uncheck any archive you'd like to keep for future runs, or check cached baselines below if you want to remove them too."),
-                    ),
-            )
-            .child(if items.is_empty() {
-                div()
-                    .flex_shrink_0()
-                    .p_4()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.card)
-                    .text_xs()
-                    .text_color(p.muted)
-                    .child("Nothing left to clean up — no cached release archives or temporary baseline instances were found.")
-            } else {
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
                     .overflow_hidden()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(p.border_hover)
+                    .bg(p.bg)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .px_4()
+                            .py_3()
+                            .bg(p.surface)
+                            .border_b_1()
+                            .border_color(p.border)
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.muted)
-                                    .child(format!(
-                                        "CACHED ARCHIVES & TEMPORARY FILES ({} total)",
-                                        format_size_bytes(total_bytes)
-                                    )),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.fg)
+                                            .child("Cache Cleanup"),
+                                    )
+                                    .child(div().text_xs().text_color(p.muted).child(format!(
+                                        "{} used across {} item(s)",
+                                        format_size_bytes(total_bytes),
+                                        item_count
+                                    ))),
                             )
+                            .child(
+                                div()
+                                    .id("cache-modal-close-x")
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .bg(p.card)
+                                    .hover(|s| s.bg(p.card_hover).border_color(p.border_hover))
+                                    .text_xs()
+                                    .text_color(p.fg)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.close_cache_modal(cx)),
+                                    )
+                                    .child("✕"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .min_w(px(0.0))
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .overflow_hidden()
+                            .child(self.render_cleanup_info_banner("Manage Cached Files"))
+                            .when(is_busy, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(p.warn_fg)
+                                        .bg(p.warn_tint)
+                                        .text_xs()
+                                        .text_color(p.warn_fg)
+                                        .child("An operation is currently running. Wait for it to finish before deleting cached files."),
+                                )
+                            })
+                            .when_some(self.cache_modal_status.clone(), |el, status| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(p.success_border)
+                                        .bg(p.success_tint)
+                                        .text_xs()
+                                        .text_color(p.success_fg)
+                                        .child(status),
+                                )
+                            })
+                            .when_some(self.cache_modal_error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(p.danger_fg)
+                                        .bg(p.danger_tint)
+                                        .text_xs()
+                                        .text_color(p.danger_fg)
+                                        .child(err),
+                                )
+                            })
+                            .child(self.render_cleanup_items_panel(CleanupScope::Modal, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_4()
+                            .py_3()
+                            .bg(p.surface)
+                            .border_t_1()
+                            .border_color(p.border)
+                            .child(div().text_xs().text_color(p.muted).child(if sel_count > 0 {
+                                format!(
+                                    "{sel_count} item(s) selected ({} to free)",
+                                    format_size_bytes(sel_bytes)
+                                )
+                            } else if item_count == 0 {
+                                "Cache is empty".to_string()
+                            } else {
+                                "No items selected".to_string()
+                            }))
                             .child(
                                 div()
                                     .flex()
@@ -3023,209 +3612,60 @@ impl UpgradeWizardApp {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .id("cleanup-select-all")
+                                            .id("cache-modal-close-btn")
                                             .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(p.accent_fg)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                for item in &mut this.cleanup_items {
-                                                    item.selected = true;
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child("Select All"),
-                                    )
-                                    .child(div().text_xs().text_color(p.muted).child("·"))
-                                    .child(
-                                        div()
-                                            .id("cleanup-keep-all")
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(p.accent_fg)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                for item in &mut this.cleanup_items {
-                                                    item.selected = false;
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child("Keep All"),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .w_full()
-                            .flex()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(p.border)
-                            .bg(p.surface)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .id("cleanup-items-list")
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .h_full()
-                                    .min_h(px(0.0))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.cleanup_scroll_handle)
-                                    .on_scroll(|_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .p_2()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1p5()
-                                    .children(items.into_iter().enumerate().map(|(idx, item)| {
-                                        let kind_badge = match item.kind {
-                                            CleanupItemKind::CachedReleaseZip => "Cached .zip",
-                                            CleanupItemKind::TempBaselineInstance => {
-                                                "Temp Baseline"
-                                            }
-                                            CleanupItemKind::CachedBaselineBundle => {
-                                                "Cached Baseline"
-                                            }
-                                        };
-                                        let is_sel = item.selected;
-                                        div()
-                                            .id(("cleanup-item", idx))
-                                            .cursor_pointer()
-                                            .flex_shrink_0()
-                                            .w_full()
-                                            .overflow_hidden()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_3()
                                             .px_3()
-                                            .py_2p5()
+                                            .py_2()
                                             .rounded_md()
                                             .border_1()
-                                            .border_color(if is_sel {
-                                                p.danger_fg
-                                            } else {
-                                                p.border
+                                            .border_color(p.border)
+                                            .bg(p.card)
+                                            .hover(|s| {
+                                                s.bg(p.card_hover).border_color(p.border_hover)
                                             })
-                                            .bg(if is_sel { p.danger_tint } else { p.card })
-                                            .hover(|s| s.border_color(p.border_hover))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(entry) = this.cleanup_items.get_mut(idx)
-                                                {
-                                                    entry.selected = !entry.selected;
-                                                    cx.notify();
-                                                }
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.fg)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.close_cache_modal(cx)
                                             }))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .overflow_hidden()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_3()
-                                                    .child(
-                                                        div()
-                                                            .w(px(16.0))
-                                                            .h(px(16.0))
-                                                            .flex_shrink_0()
-                                                            .rounded_sm()
-                                                            .border_1()
-                                                            .border_color(if is_sel {
-                                                                p.danger_fg
-                                                            } else {
-                                                                p.border_hover
-                                                            })
-                                                            .bg(if is_sel {
-                                                                p.danger_fg
-                                                            } else {
-                                                                p.surface
-                                                            })
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .text_xs()
-                                                            .text_color(p.primary_fg)
-                                                            .child(if is_sel { "✓" } else { "" }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w(px(0.0))
-                                                            .overflow_hidden()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap_0p5()
-                                                            .child(
-                                                                div()
-                                                                    .w_full()
-                                                                    .overflow_hidden()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap_2()
-                                                                    .child(
-                                                                        div()
-                                                                            .min_w(px(0.0))
-                                                                            .overflow_hidden()
-                                                                            .text_ellipsis()
-                                                                            .text_xs()
-                                                                            .font_weight(
-                                                                                FontWeight::SEMIBOLD,
-                                                                            )
-                                                                            .text_color(p.fg)
-                                                                            .child(item.label),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .flex_shrink_0()
-                                                                            .px_1p5()
-                                                                            .py_0p5()
-                                                                            .rounded_sm()
-                                                                            .border_1()
-                                                                            .border_color(p.border)
-                                                                            .bg(p.surface)
-                                                                            .text_xs()
-                                                                            .text_color(p.muted)
-                                                                            .child(kind_badge),
-                                                                    ),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .w_full()
-                                                                    .text_xs()
-                                                                    .text_color(p.muted)
-                                                                    .child(item.detail),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .w_full()
-                                                                    .overflow_hidden()
-                                                                    .text_ellipsis()
-                                                                    .text_xs()
-                                                                    .text_color(p.muted)
-                                                                    .child(
-                                                                        item.path
-                                                                            .display()
-                                                                            .to_string(),
-                                                                    ),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.fg)
-                                                    .child(format_size_bytes(item.size_bytes)),
-                                            )
-                                    })),
-                            )
-                            .when_some(cleanup_scrollbar, |el, bar| el.child(bar)),
-                    )
-            })
+                                            .child("Close"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("cache-modal-delete-btn")
+                                            .px_4()
+                                            .py_2()
+                                            .rounded_md()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .when(can_delete, |el| {
+                                                el.cursor_pointer()
+                                                    .bg(p.primary_bg)
+                                                    .hover(|s| s.bg(p.primary_hover))
+                                                    .text_color(p.primary_fg)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.execute_cache_modal_cleanup(cx)
+                                                    }))
+                                            })
+                                            .when(!can_delete, |el| {
+                                                el.border_1()
+                                                    .border_color(p.border)
+                                                    .bg(p.card)
+                                                    .text_color(p.muted)
+                                            })
+                                            .child(if sel_count > 0 {
+                                                format!(
+                                                    "Delete Selected ({})",
+                                                    format_size_bytes(sel_bytes)
+                                                )
+                                            } else {
+                                                "Delete Selected".to_string()
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
     }
 
     fn handle_instance_name_key_down(
@@ -4732,6 +5172,7 @@ impl Render for UpgradeWizardApp {
             .map(|p| p.data_actions.len())
             .unwrap_or(0);
         let cleanup_items_count = self.cleanup_items.len();
+        let cache_modal_items_count = self.cache_modal_items.len();
 
         let visible_release_count = self
             .upstream_releases
@@ -4789,6 +5230,7 @@ impl Render for UpgradeWizardApp {
 
         div()
             .id("upgradenh-root")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -4816,6 +5258,9 @@ impl Render for UpgradeWizardApp {
                             }
                             ActiveScrollbar::CleanupList => {
                                 Some((300.0, cleanup_items_count as f32 * 78.0 + 16.0))
+                            }
+                            ActiveScrollbar::CacheModalList => {
+                                Some((300.0, cache_modal_items_count as f32 * 78.0 + 16.0))
                             }
                         };
                         this.scrub_scrollbar_to(active_bar, ev.position.y, fallback);
@@ -4863,5 +5308,8 @@ impl Render for UpgradeWizardApp {
             })
             .child(middle_viewport)
             .child(self.render_wizard_footer(cx))
+            .when(self.cache_modal_open, |el| {
+                el.child(self.render_cache_modal(cx))
+            })
     }
 }
