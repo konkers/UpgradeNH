@@ -1476,8 +1476,7 @@ pub struct CleanupItem {
 
 /// Discover cached release `.zip` archives, temporary baseline instances, and cached baselines.
 ///
-/// Downloaded archives and temporary instances are selected for removal by default;
-/// cached baselines are unselected by default.
+/// All discovered items are selected for removal by default.
 pub fn discover_cleanup_items(instances_dir: Option<&Path>) -> Vec<CleanupItem> {
     let mut items = Vec::new();
 
@@ -1536,7 +1535,7 @@ pub fn discover_cleanup_items(instances_dir: Option<&Path>) -> Vec<CleanupItem> 
         }
     }
 
-    // 3. Cached clean first-launch baseline bundles (default OFF)
+    // 3. Cached clean first-launch baseline bundles (default ON)
     let baselines_dir = local_baseline_cache_dir();
     if baselines_dir.is_dir() {
         for entry in WalkDir::new(&baselines_dir)
@@ -1563,10 +1562,11 @@ pub fn discover_cleanup_items(instances_dir: Option<&Path>) -> Vec<CleanupItem> 
             items.push(CleanupItem {
                 kind: CleanupItemKind::CachedBaselineBundle,
                 label: format!("GTNH {version} ({variant}) baseline"),
-                detail: "Cached clean first-launch baseline — keep to skip baseline capture on future upgrades".into(),
+                detail: "Cached clean first-launch baseline — uncheck to keep for future runs"
+                    .into(),
                 path,
                 size_bytes,
-                selected: false,
+                selected: true,
             });
         }
     }

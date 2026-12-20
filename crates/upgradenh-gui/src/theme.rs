@@ -28,6 +28,7 @@ pub struct Palette {
     pub warn_tint: Rgba,
     pub danger_fg: Rgba,
     pub danger_tint: Rgba,
+    pub backdrop: Rgba,
 }
 
 impl Palette {
@@ -58,6 +59,7 @@ impl Palette {
             warn_tint: rgba(0xf59e0b24),
             danger_fg: rgb(0xf87171),
             danger_tint: rgba(0xef444424),
+            backdrop: rgba(0x00000099),
         }
     }
 
@@ -88,6 +90,7 @@ impl Palette {
             warn_tint: rgba(0xf59e0b22),
             danger_fg: rgb(0xb91c1c),
             danger_tint: rgba(0xef444422),
+            backdrop: rgba(0x09090b77),
         }
     }
 }
