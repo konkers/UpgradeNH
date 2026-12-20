@@ -10,9 +10,9 @@ use crate::baseline::{
 use crate::plan::{CancelToken, CoreEvent, JavaVariant};
 use crate::release;
 
-/// Default plain-Git `index.json` URL in the companion `upgradenh-baselines` repository.
+/// Default `index.json` manifest URL on the `baselines-cdn` Release in `upgradenh-baselines`.
 pub const DEFAULT_BASELINES_INDEX_URL: &str =
-    "https://raw.githubusercontent.com/konkers/upgradenh-baselines/main/index.json";
+    "https://github.com/konkers/upgradenh-baselines/releases/download/baselines-cdn/index.json";
 
 /// Default GitHub Release asset base URL in `upgradenh-baselines`.
 pub const DEFAULT_BASELINES_CDN_BASE_URL: &str =
@@ -35,8 +35,14 @@ pub fn fetch_remote_baseline_index(explicit_url: Option<&str>) -> Result<Baselin
         std::process::id(),
         Timestamp::now().as_nanosecond()
     ));
-    let download_result =
+    let mut download_result =
         fetch_url_or_local_file(index_url, &temp_path, &CancelToken::new(), |_, _| {});
+    if download_result.is_err() && !index_url.starts_with("file://") {
+        // Mask the brief sub-second `--clobber` replacement window on GitHub Releases.
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        download_result =
+            fetch_url_or_local_file(index_url, &temp_path, &CancelToken::new(), |_, _| {});
+    }
     if let Err(err) = download_result {
         let _ = fs::remove_file(&temp_path);
         return Err(err).with_context(|| format!("Failed to fetch baseline index {index_url}"));
